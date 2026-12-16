@@ -33,7 +33,7 @@ const POINT_VERT = `
   void main() {
     vColor = color;
     vec4 mv = modelViewMatrix * vec4(position, 1.0);
-    gl_PointSize = clamp(aSize * (28.0 / -mv.z), 1.0, 22.0);
+    gl_PointSize = clamp(aSize * (30.0 / -mv.z), 1.0, 18.0);
     gl_Position = projectionMatrix * mv;
   }
 `;
@@ -49,7 +49,10 @@ const POINT_FRAG = `
   }
 `;
 
-const HOME_RADIUS = 2.62;
+const HOME_RADIUS = 3.32;
+const HOME_AZIMUTH = 1.38;
+const HOME_POLAR = 1.36;
+const HOME_LOOK = [0, 0.08, 0];
 
 function mulberry32(seed) {
   let a = seed >>> 0;
@@ -100,27 +103,143 @@ function gramsOf(text) {
   return out;
 }
 
-function insideBrain(x, y, z) {
-  const side = x >= 0 ? 1 : -1;
-  const hx = x - side * 0.2;
-  const ellipsoid = (hx * hx) / (0.9 * 0.9) + (y * y) / (0.78 * 0.78) + ((z - 0.02) * (z - 0.02)) / (0.62 * 0.62);
-  const fissure = Math.abs(x) < 0.045 * (0.7 + Math.max(y, 0)) && y > 0.02 && z > -0.4;
-  const cx = x * 0.9;
-  const cy = y + 0.8;
-  const cz = z + 0.26;
-  const cerebellum = (cx * cx) / (0.64 * 0.64) + (cy * cy) / (0.28 * 0.28) + (cz * cz) / (0.46 * 0.46);
-  if (fissure && ellipsoid < 1.15) return false;
-  return ellipsoid <= 1 || cerebellum <= 1;
+function sdEllipsoid(x, y, z, cx, cy, cz, rx, ry, rz) {
+  const px = x - cx;
+  const py = y - cy;
+  const pz = z - cz;
+  const k0 = Math.hypot(px / rx, py / ry, pz / rz);
+  const k1 = Math.hypot(px / (rx * rx), py / (ry * ry), pz / (rz * rz));
+  return k0 * (k0 - 1) / Math.max(1e-6, k1);
 }
 
-function randomInBrain(rng) {
-  for (let i = 0; i < 80; i++) {
-    const x = (rng() * 2 - 1) * 1.35;
-    const y = (rng() * 2 - 1) * 0.95;
-    const z = (rng() * 2 - 1) * 0.85;
-    if (insideBrain(x, y, z)) return [x, y, z];
+function smin(a, b, k) {
+  const h = Math.max(k - Math.abs(a - b), 0) / k;
+  return Math.min(a, b) - h * h * k * 0.25;
+}
+
+function sdStem(x, y, z) {
+  const ax = 0;
+  const ay = -0.04;
+  const az = -0.16;
+  const bx = 0;
+  const by = -0.74;
+  const bz = -0.02;
+  const ra = 0.12;
+  const rb = 0.05;
+  const pax = x - ax;
+  const pay = y - ay;
+  const paz = z - az;
+  const bax = bx - ax;
+  const bay = by - ay;
+  const baz = bz - az;
+  const height = Math.hypot(bax, bay, baz) || 1;
+  const ux = bax / height;
+  const uy = bay / height;
+  const uz = baz / height;
+  const t = Math.max(0, Math.min(1, (pax * ux + pay * uy + paz * uz) / height));
+  const radius = ra + (rb - ra) * t;
+  const cx = ax + ux * height * t;
+  const cy = ay + uy * height * t;
+  const cz = az + uz * height * t;
+  return Math.hypot(x - cx, y - cy, z - cz) - radius;
+}
+
+function gyri(x, y, z) {
+  const fold = Math.sin(x * 11 + 1.7) * Math.sin(y * 9) * Math.cos(z * 10)
+    + 0.55 * Math.sin(x * 22 + z * 17) * Math.cos(y * 19);
+  return fold * 0.022;
+}
+
+function hemi(x, y, z, side) {
+  let distance = sdEllipsoid(x, y, z, side * 0.26, 0.42, 0.58, 0.32, 0.38, 0.32);
+  distance = smin(distance, sdEllipsoid(x, y, z, side * 0.26, 0.52, 0.06, 0.3, 0.24, 0.36), 0.14);
+  distance = smin(distance, sdEllipsoid(x, y, z, side * 0.44, -0.02, 0.36, 0.28, 0.22, 0.34), 0.055);
+  distance = smin(distance, sdEllipsoid(x, y, z, side * 0.2, 0.28, -0.46, 0.24, 0.26, 0.22), 0.1);
+  return distance;
+}
+
+function fissure(x, y, z) {
+  const slab = Math.abs(x) - 0.12;
+  const region = sdEllipsoid(x, y, z, 0, 0.4, 0.05, 0.34, 0.46, 0.9);
+  return Math.max(slab, region);
+}
+
+function sylvian(x, y, z, side) {
+  return sdEllipsoid(x, y, z, side * 0.4, 0.14, 0.22, 0.16, 0.06, 0.34);
+}
+
+function cerebellumCleft(x, y, z) {
+  return sdEllipsoid(x, y, z, 0, 0.0, -0.5, 0.55, 0.065, 0.22);
+}
+
+function brainSdf(x, y, z) {
+  let distance = smin(hemi(x, y, z, -1), hemi(x, y, z, 1), 0.012);
+  distance = smin(distance, sdEllipsoid(x, y, z, -0.2, -0.2, -0.62, 0.26, 0.17, 0.2), 0.08);
+  distance = smin(distance, sdEllipsoid(x, y, z, 0.2, -0.2, -0.62, 0.26, 0.17, 0.2), 0.08);
+  distance = smin(distance, sdEllipsoid(x, y, z, 0, -0.16, -0.54, 0.1, 0.12, 0.14), 0.07);
+  distance = smin(distance, sdStem(x, y, z), 0.09);
+  distance += gyri(x, y, z) * (y > -0.28 ? 1 : 0.2);
+  distance = Math.max(distance, -fissure(x, y, z));
+  distance = Math.max(distance, -sylvian(x, y, z, -1));
+  distance = Math.max(distance, -sylvian(x, y, z, 1));
+  distance = Math.max(distance, -cerebellumCleft(x, y, z));
+  return distance;
+}
+
+function sampleBox(rng, x0, x1, y0, y1, z0, z1) {
+  return [x0 + rng() * (x1 - x0), y0 + rng() * (y1 - y0), z0 + rng() * (z1 - z0)];
+}
+
+function sampleShell(rng) {
+  for (let i = 0; i < 28; i++) {
+    const [x, y, z] = sampleBox(rng, -1.15, 1.15, -1.2, 1.05, -1.1, 1.15);
+    const distance = brainSdf(x, y, z);
+    if (distance < 0.02 && distance > -0.08) return [x, y, z];
   }
-  return [0, 0.05, 0];
+  return null;
+}
+
+function sampleInside(rng) {
+  for (let i = 0; i < 24; i++) {
+    const [x, y, z] = sampleBox(rng, -0.85, 0.85, -0.15, 0.85, -0.55, 0.85);
+    if (brainSdf(x, y, z) < -0.09) return [x, y, z];
+  }
+  return null;
+}
+
+function sampleFrontalShell(rng) {
+  for (let i = 0; i < 16; i++) {
+    const side = rng() < 0.5 ? -1 : 1;
+    const x = side * (0.02 + rng() * 0.72);
+    const y = 0.12 + rng() * 0.72;
+    const z = 0.22 + rng() * 0.72;
+    const distance = brainSdf(x, y, z);
+    if (distance < 0.02 && distance > -0.08) return [x, y, z];
+  }
+  return null;
+}
+
+function sampleStem(rng) {
+  for (let i = 0; i < 16; i++) {
+    const t = rng();
+    const y = -0.04 + (-0.74 + 0.04) * t;
+    const z = -0.16 + (-0.02 + 0.16) * t;
+    const angle = rng() * Math.PI * 2;
+    const radius = (0.11 + (0.04 - 0.11) * t) * (0.62 + rng() * 0.4);
+    const x = Math.cos(angle) * radius;
+    const zz = z + Math.sin(angle) * radius * 0.35;
+    const distance = brainSdf(x, y, zz);
+    if (distance < 0.03 && distance > -0.09) return [x, y, zz];
+  }
+  return null;
+}
+
+function nudge(rng, origin, spread) {
+  return [
+    origin[0] + (rng() - 0.5) * spread,
+    origin[1] + (rng() - 0.5) * spread * 0.7,
+    origin[2] + (rng() - 0.5) * spread,
+  ];
 }
 
 function around(rng, origin, spread) {
@@ -128,10 +247,18 @@ function around(rng, origin, spread) {
     const x = origin[0] + (rng() + rng() - 1) * spread;
     const y = origin[1] + (rng() + rng() - 1) * spread * 0.85;
     const z = origin[2] + (rng() + rng() - 1) * spread;
-    if (insideBrain(x, y, z)) return [x, y, z];
+    if (brainSdf(x, y, z) < 0.01) return [x, y, z];
   }
   return origin.slice();
 }
+
+const LOBES = [
+  [0.26, 0.42, 0.52],
+  [0.4, -0.02, 0.32],
+  [0.26, 0.48, 0.04],
+  [0.18, 0.26, -0.42],
+  [0.16, -0.14, -0.56],
+];
 
 function dustColor(rng, hot) {
   const roll = rng();
@@ -248,9 +375,9 @@ function buildGraph(rawEntries) {
   });
 
   const catPos = categories.map((_category, index) => {
-    const angle = -Math.PI / 2 + (index / Math.max(1, categories.length)) * Math.PI * 2;
-    const lift = ((index % 3) - 1) * 0.34;
-    return [Math.cos(angle) * 0.7, lift, Math.sin(angle) * 0.52];
+    const lobe = LOBES[index % LOBES.length];
+    const side = index % 2 === 0 ? -1 : 1;
+    return [lobe[0] * side, lobe[1], lobe[2]];
   });
   const positions = new Array(nodes.length);
   nodes.forEach((node, index) => {
@@ -259,7 +386,7 @@ function buildGraph(rawEntries) {
   nodes.forEach((node, index) => {
     if (node.kind !== "qa") return;
     const home = catPos[node.catIndex] || [0, 0, 0];
-    positions[index] = around(rng, home, 0.48);
+    positions[index] = around(rng, home, 0.26);
   });
   nodes.forEach((node, index) => {
     if (node.kind !== "keyword") return;
@@ -277,7 +404,7 @@ function buildGraph(rawEntries) {
       if (!at) continue;
       acc[0] += at[0]; acc[1] += at[1]; acc[2] += at[2];
     }
-    const home = best.length ? acc.map((value) => value / best.length) : randomInBrain(rng);
+    const home = best.length ? acc.map((value) => value / best.length) : (sampleInside(rng) || LOBES[0].slice());
     positions[index] = around(rng, home, 0.1);
   });
 
@@ -338,10 +465,10 @@ export function mountKnowledgeMap(canvas, { onDetail } = {}) {
   const raycaster = new Raycaster();
   raycaster.params.Points.threshold = 0.07;
   const pointer = new Vector2();
-  const look = new Vector3(0, 0.04, 0);
-  const lookGoal = new Vector3(0, 0.04, 0);
-  let azimuth = 0.22;
-  let polar = 1.22;
+  const look = new Vector3(...HOME_LOOK);
+  const lookGoal = new Vector3(...HOME_LOOK);
+  let azimuth = HOME_AZIMUTH;
+  let polar = HOME_POLAR;
   let radius = HOME_RADIUS;
   let radiusGoal = HOME_RADIUS;
   let raf = 0;
@@ -469,7 +596,7 @@ export function mountKnowledgeMap(canvas, { onDetail } = {}) {
 
     graph.active = on;
     if (!filtering) {
-      lookGoal.set(0, 0.04, 0);
+      lookGoal.set(...HOME_LOOK);
       radiusGoal = HOME_RADIUS;
       return;
     }
@@ -482,7 +609,7 @@ export function mountKnowledgeMap(canvas, { onDetail } = {}) {
       count++;
     });
     if (!count) {
-      lookGoal.set(0, 0.04, 0);
+      lookGoal.set(...HOME_LOOK);
       radiusGoal = HOME_RADIUS;
       return;
     }
@@ -578,10 +705,21 @@ export function mountKnowledgeMap(canvas, { onDetail } = {}) {
 
     const dust = [];
     const pushDust = (at, color, size, anchor) => dust.push({ at, color, size, anchor });
-    for (let i = 0; i < 6800; i++) pushDust(randomInBrain(rng), dustColor(rng, false), 0.85 + rng() * 0.9, -1);
-    for (let i = 0; i < 3200; i++) {
-      const at = around(rng, [-0.48, 0.04, 0.02], 0.46);
-      pushDust(at, dustColor(rng, true), 0.9 + rng() * 0.85, -1);
+    for (let i = 0; i < 7600; i++) {
+      const at = sampleShell(rng);
+      if (at) pushDust(at, dustColor(rng, false), 0.9 + rng() * 1.05, -1);
+    }
+    for (let i = 0; i < 550; i++) {
+      const at = sampleInside(rng);
+      if (at) pushDust(at, dustColor(rng, false).map((channel) => channel * 0.62), 0.5 + rng() * 0.4, -1);
+    }
+    for (let i = 0; i < 280; i++) {
+      const at = sampleStem(rng);
+      if (at) pushDust(at, dustColor(rng, false), 0.7 + rng() * 0.45, -1);
+    }
+    for (let i = 0; i < 520; i++) {
+      const at = sampleFrontalShell(rng);
+      if (at) pushDust(at, dustColor(rng, true), 0.95 + rng() * 0.45, -1);
     }
     nodes.forEach((node, index) => {
       const copies = node.kind === "category" ? 18 : node.kind === "qa" ? 7 : 3;
@@ -642,9 +780,9 @@ export function mountKnowledgeMap(canvas, { onDetail } = {}) {
     edgeLines.renderOrder = 2;
 
     const hair = [];
-    for (let n = 0; n < 3600; n++) {
+    for (let n = 0; n < 1600; n++) {
       const speck = dust[Math.floor(rng() * dust.length)];
-      const next = around(rng, speck.at, 0.14 + rng() * 0.08);
+      const next = nudge(rng, speck.at, 0.045 + rng() * 0.03);
       hair.push([speck.at, next]);
     }
     const whiskerPos = new Float32Array(Math.max(1, hair.length) * 6);
@@ -679,12 +817,12 @@ export function mountKnowledgeMap(canvas, { onDetail } = {}) {
   }
 
   function resetView() {
-    azimuth = 0.22;
-    polar = 1.22;
+    azimuth = HOME_AZIMUTH;
+    polar = HOME_POLAR;
     radius = HOME_RADIUS;
     radiusGoal = HOME_RADIUS;
-    look.set(0, 0.04, 0);
-    lookGoal.set(0, 0.04, 0);
+    look.set(...HOME_LOOK);
+    lookGoal.set(...HOME_LOOK);
     pinned = null;
     emit(null);
   }
@@ -745,7 +883,7 @@ export function mountKnowledgeMap(canvas, { onDetail } = {}) {
   function onWheel(event) {
     event.preventDefault();
     const next = radiusGoal * (event.deltaY > 0 ? 1.08 : 0.92);
-    radiusGoal = Math.min(7.2, Math.max(1.45, next));
+    radiusGoal = Math.min(8.2, Math.max(1.9, next));
   }
 
   function onPointerLeave() {
