@@ -1,6 +1,6 @@
 import { CONFIG } from "./config.js";
 import { decryptJson, encryptJson } from "./crypto.js";
-import { MAP_SWATCHES, mountKnowledgeMap } from "./map3d.js";
+import { KM_COLORS, buildEntryGraph, categoryColorMap } from "./map-graph.js";
 import {
   clearToken,
   fetchContent,
@@ -33,11 +33,54 @@ const state = {
   inboxFilters: { q: "", status: "" },
   mapQuery: "",
   mapCategory: "",
+  mapHubs: false,
   saving: false,
 };
 
 const mapState = { sig: "" };
 let mapView = null;
+let mapBoot = 0;
+let kmLoading = null;
+
+const KM_SCRIPTS = [
+  "three.min.js",
+  "CopyShader.js",
+  "LuminosityHighPassShader.js",
+  "EffectComposer.js",
+  "RenderPass.js",
+  "ShaderPass.js",
+  "UnrealBloomPass.js",
+  "brain-cloud.js",
+  "knowledge-map.js",
+];
+
+function loadScript(src) {
+  return new Promise((resolve, reject) => {
+    if ([...document.scripts].some((node) => node.src === src)) {
+      resolve();
+      return;
+    }
+    const script = document.createElement("script");
+    script.src = src;
+    script.onload = () => resolve();
+    script.onerror = () => reject(new Error("載入失敗：" + src));
+    document.head.appendChild(script);
+  });
+}
+
+function loadKnowledgeMap() {
+  if (window.THREE && window.startKnowledgeMap && window.graphToBrainCloud && window.BRAIN_CLOUD) return Promise.resolve();
+  if (!kmLoading) {
+    kmLoading = KM_SCRIPTS.reduce(
+      (chain, name) => chain.then(() => loadScript(new URL("./km/" + name, import.meta.url).href)),
+      Promise.resolve(),
+    ).catch((error) => {
+      kmLoading = null;
+      throw error;
+    });
+  }
+  return kmLoading;
+}
 
 function $(id) { return document.getElementById(id); }
 
@@ -506,27 +549,32 @@ async function renderHistory() {
   }
 }
 
-function showMapHover(detail) {
-  const tip = $("map-hover");
-  if (!tip) return;
-  if (!detail) {
-    tip.hidden = true;
+function shortCategory(category) {
+  return String(category || "").replace(/^[一二三四五六七八九十]+、/, "");
+}
+
+function showMapNode(node) {
+  if (!node || !mapView) {
+    showMapDetail(null);
     return;
   }
-  tip.hidden = false;
-  $("map-hover-title").textContent = detail.title || "";
-  $("map-hover-cat").textContent = detail.category || "";
-  const stage = tip.parentElement;
-  const width = stage.clientWidth;
-  const height = stage.clientHeight;
-  const tipWidth = tip.offsetWidth || 180;
-  const tipHeight = tip.offsetHeight || 48;
-  let left = detail.x + 16;
-  let top = detail.y + 18;
-  if (left + tipWidth > width - 8) left = detail.x - tipWidth - 14;
-  if (top + tipHeight > height - 8) top = detail.y - tipHeight - 12;
-  tip.style.left = Math.max(8, left) + "px";
-  tip.style.top = Math.max(8, top) + "px";
+  const related = [];
+  for (const link of mapView.links || []) {
+    const otherId = link.source === node.id ? link.target : link.target === node.id ? link.source : "";
+    if (!otherId) continue;
+    const other = (mapView.entries || []).find((entry) => entry.id === otherId);
+    if (!other) continue;
+    related.push({ id: other.id, question: other.title || other.id, category: shortCategory(other.group) });
+    if (related.length >= 6) break;
+  }
+  mapView.highlight?.(node.id);
+  showMapDetail({
+    kicker: `${node.id} · ${shortCategory(node.group)}`,
+    title: node.title || node.id,
+    body: node.answer || "",
+    entryId: node.id,
+    related,
+  });
 }
 
 function showMapDetail(detail) {
@@ -550,7 +598,7 @@ function showMapDetail(detail) {
     ...items.map((item) => h("button", {
       type: "button",
       class: "map-related-item",
-      "data-action": "open-entry",
+      "data-action": "map-focus",
       "data-id": item.id,
     }, [
       h("span", { text: `${item.id} · ${item.category || ""}` }),
@@ -562,14 +610,17 @@ function showMapDetail(detail) {
 function ensureMap() {
   const page = $("page-map");
   if (page.dataset.ready !== "1") {
+    const hub = h("input", { id: "map-hubs", type: "checkbox" });
+    if (state.mapHubs) hub.checked = true;
     page.replaceChildren(
       h("div", { class: "map-tools" }, [
         h("input", { id: "map-q", type: "search", placeholder: "搜尋題目、編號或分類", autocomplete: "off" }),
         h("select", { id: "map-category" }),
+        h("label", { class: "map-hub" }, [hub, "顯示腦區名稱"]),
         h("button", { class: "btn sm", type: "button", "data-action": "map-reset", text: "重設視角" }),
         h("span", { class: "count-line", id: "map-count" }),
       ]),
-      h("div", { class: "map-stage" }, [
+      h("div", { class: "map-stage", id: "map-stage" }, [
         h("canvas", { id: "map-canvas" }),
         h("aside", { class: "legend", id: "map-legend" }),
         h("aside", { id: "map-tip", class: "map-panel", hidden: true }, [
@@ -582,42 +633,75 @@ function ensureMap() {
           h("div", { id: "map-related", class: "map-related" }),
           h("button", { type: "button", class: "btn sm", id: "map-open", hidden: true, "data-action": "open-entry", text: "開啟此條目" }),
         ]),
-        h("div", { id: "map-hover", class: "map-tooltip", hidden: true }, [
-          h("div", { id: "map-hover-title", class: "map-tooltip-title" }),
-          h("div", { id: "map-hover-cat", class: "map-tooltip-cat" }),
-        ]),
-        h("div", { class: "map-hint", text: "拖曳旋轉・滾輪縮放・停一下會緩緩自轉" }),
+        h("div", { class: "kmtip" }),
+        h("div", { class: "map-hint", text: "拖曳旋轉 · 滾輪縮放 · 點一下看條目" }),
       ]),
     );
     page.dataset.ready = "1";
-    mapView = mountKnowledgeMap($("map-canvas"), { onHover: showMapHover, onSelect: showMapDetail });
   }
   const cats = categoriesOf(state.kb.entries);
+  const colors = categoryColorMap(state.kb.entries);
   fillSelect($("map-category"), [{ value: "", label: "全部" }, ...cats.map((cat) => ({ value: cat, label: cat }))], state.mapCategory);
   const query = $("map-q");
   if (document.activeElement !== query) query.value = state.mapQuery;
+  const hubs = $("map-hubs");
+  if (hubs && document.activeElement !== hubs) hubs.checked = !!state.mapHubs;
   const legend = $("map-legend");
   legend.replaceChildren(
     h("h3", { text: "分類（點一下聚焦）" }),
-    ...cats.map((cat, index) => h("button", {
+    ...cats.map((cat) => h("button", {
       type: "button", "data-action": "legend-cat", "data-category": cat, class: state.mapCategory === cat ? "active" : "",
     }, [
-      h("i", { class: "swatch", style: `background:${MAP_SWATCHES[index % MAP_SWATCHES.length]};color:${MAP_SWATCHES[index % MAP_SWATCHES.length]}` }),
-      cat.replace(/^[一二三四五六七八九十]+、/, ""),
+      h("i", { class: "swatch", style: `background:${colors.get(cat) || KM_COLORS[0]};color:${colors.get(cat) || KM_COLORS[0]}` }),
+      shortCategory(cat),
       h("span", { class: "count", text: String(state.kb.entries.filter((entry) => entry.category === cat).length) }),
     ])),
-    h("p", { text: "每一筆問答是一顆光點，同分類聚成一塊腦區。線是分類、用詞或來源的關聯。點分類會把其他區淡掉。" }),
+    h("p", { text: "光點沿人腦表面排開。點分類會聚焦該區，其餘變淡。點一下條目可看內容。" }),
   );
+  const ticket = ++mapBoot;
   const sig = `${state.kb.meta?.updatedAt || ""}:${state.kb.entries.length}:${state.kb.entries.map((entry) => entry.id).join(",")}`;
-  if (mapView.signature !== sig) {
-    mapView.setEntries(state.kb.entries);
-    mapView.signature = sig;
-    mapState.sig = sig;
-  }
-  mapView.setFilter({ query: state.mapQuery, category: state.mapCategory });
-  const stats = mapView.stats();
-  $("map-count").textContent = `${stats.nodes} 節點・${stats.edges} 條關聯`;
-  mapView.start();
+  loadKnowledgeMap().then(() => {
+    if (ticket !== mapBoot || state.route !== "map" || !$("map-stage")) return;
+    if (!mapView || mapView.signature !== sig) {
+      mapView?.dispose();
+      const graph = buildEntryGraph(state.kb.entries);
+      const brain = window.graphToBrainCloud(graph, {
+        colorOf: (group) => colors.get(group) || KM_COLORS[0],
+      });
+      const ctl = window.startKnowledgeMap($("map-stage"), brain, {
+        showHubs: !!state.mapHubs,
+        clearColor: 0x1F1A14,
+        onSelect: showMapNode,
+      });
+      mapView = {
+        signature: sig,
+        entries: brain.entries,
+        links: brain.links,
+        resetView() { ctl.reset(); },
+        clearSelection() { ctl.clearSel(); showMapDetail(null); },
+        setFilter({ query = "", category = "" } = {}) {
+          ctl.setQuery(query);
+          ctl.setFocus(category || null);
+        },
+        setShowHubs(value) { ctl.setShowHubs(value); },
+        highlight(id) { ctl.highlight(id); },
+        start() { ctl.start(); },
+        stop() { ctl.stop(); },
+        dispose() { ctl.destroy(); },
+        stats() { return { nodes: brain.entries.length, edges: brain.links.length }; },
+      };
+      mapState.sig = sig;
+    }
+    mapView.setShowHubs(!!state.mapHubs);
+    mapView.setFilter({ query: state.mapQuery, category: state.mapCategory });
+    const stats = mapView.stats();
+    const count = $("map-count");
+    if (count) count.textContent = `${stats.nodes} 節點・${stats.edges} 條關聯`;
+    mapView.start();
+  }).catch(() => {
+    const count = $("map-count");
+    if (count) count.textContent = "地圖元件載入失敗";
+  });
 }
 
 function closeModal() {
@@ -1020,6 +1104,11 @@ document.body.addEventListener("click", (event) => {
   if (action === "restore") { restore(button.dataset.sha); return; }
   if (action === "clear-token") { clearToken(); updateChrome(); closeModal(); renderRoute(true); toast("已清除權杖"); return; }
   if (action === "map-close") { mapView?.clearSelection(); return; }
+  if (action === "map-focus") {
+    const node = (mapView?.entries || []).find((entry) => entry.id === button.dataset.id);
+    if (node) showMapNode(node);
+    return;
+  }
   if (action === "legend-cat") {
     state.mapCategory = state.mapCategory === button.dataset.category ? "" : button.dataset.category;
     ensureMap();
@@ -1047,6 +1136,10 @@ document.body.addEventListener("change", (event) => {
   if (event.target.id === "kb-status") { state.filters.status = event.target.value; renderKb(false); }
   if (event.target.id === "inbox-status") { state.inboxFilters.status = event.target.value; renderInbox(); }
   if (event.target.id === "map-category") { state.mapCategory = event.target.value; ensureMap(); }
+  if (event.target.id === "map-hubs") {
+    state.mapHubs = event.target.checked;
+    mapView?.setShowHubs(state.mapHubs);
+  }
 });
 
 document.body.addEventListener("submit", (event) => {
