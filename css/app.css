@@ -431,7 +431,7 @@ input:focus, select:focus, textarea:focus {
   margin: 0;
   display: flex;
   flex-direction: column;
-  background: #100c09;
+  background: #1a1410;
 }
 
 .map-tools {
@@ -456,7 +456,10 @@ input:focus, select:focus, textarea:focus {
   display: block;
   touch-action: none;
   cursor: grab;
+  background: #1a1410;
 }
+.map-stage canvas.is-dragging { cursor: grabbing; }
+.map-stage canvas.is-hot { cursor: pointer; }
 
 .map-page .legend {
   position: absolute;
@@ -505,8 +508,8 @@ input:focus, select:focus, textarea:focus {
   z-index: 3;
   top: 12px;
   right: 12px;
-  width: min(320px, calc(100% - 220px));
-  max-height: min(48vh, 380px);
+  width: min(360px, calc(100% - 220px));
+  max-height: min(64vh, 520px);
   overflow: auto;
   background: rgba(22, 16, 12, 0.92);
   color: #fff8ee;
@@ -515,10 +518,45 @@ input:focus, select:focus, textarea:focus {
   padding: 12px 12px 10px;
   box-shadow: 0 12px 40px rgba(0, 0, 0, 0.35);
 }
+.map-panel-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 .map-panel-kicker { color: #e7c27a; font-size: 12px; margin-bottom: 4px; }
+.map-panel-close {
+  background: transparent;
+  border: none;
+  color: #e7d7c2;
+  font-size: 12px;
+  padding: 2px 4px;
+}
 .map-panel-title { font-weight: 680; line-height: 1.45; margin-bottom: 6px; }
 .map-panel-body { white-space: pre-wrap; color: #f3e6d4; font-size: 13px; line-height: 1.55; }
 .map-panel .btn { margin-top: 10px; color: var(--ink); background: #fffdf8; }
+.map-related { margin-top: 12px; display: flex; flex-direction: column; gap: 6px; }
+.map-related-label { color: #e7c27a; font-size: 12px; }
+.map-related-item {
+  text-align: left;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 226, 186, 0.12);
+  color: #fff6ea;
+  border-radius: 10px;
+  padding: 6px 8px;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+.map-related-item span { display: block; color: #e7c27a; font-size: 11px; margin-bottom: 2px; }
+.map-tooltip {
+  position: absolute;
+  z-index: 4;
+  pointer-events: none;
+  max-width: 240px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: rgba(22, 16, 12, 0.9);
+  border: 1px solid rgba(255, 220, 170, 0.16);
+  color: #fff6ea;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+}
+.map-tooltip-title { font-size: 13px; font-weight: 650; line-height: 1.4; }
+.map-tooltip-cat { margin-top: 3px; font-size: 12px; color: #e7c27a; }
 
 .toast {
   position: fixed;

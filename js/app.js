@@ -506,6 +506,29 @@ async function renderHistory() {
   }
 }
 
+function showMapHover(detail) {
+  const tip = $("map-hover");
+  if (!tip) return;
+  if (!detail) {
+    tip.hidden = true;
+    return;
+  }
+  tip.hidden = false;
+  $("map-hover-title").textContent = detail.title || "";
+  $("map-hover-cat").textContent = detail.category || "";
+  const stage = tip.parentElement;
+  const width = stage.clientWidth;
+  const height = stage.clientHeight;
+  const tipWidth = tip.offsetWidth || 180;
+  const tipHeight = tip.offsetHeight || 48;
+  let left = detail.x + 16;
+  let top = detail.y + 18;
+  if (left + tipWidth > width - 8) left = detail.x - tipWidth - 14;
+  if (top + tipHeight > height - 8) top = detail.y - tipHeight - 12;
+  tip.style.left = Math.max(8, left) + "px";
+  tip.style.top = Math.max(8, top) + "px";
+}
+
 function showMapDetail(detail) {
   const tip = $("map-tip");
   if (!tip) return;
@@ -520,6 +543,20 @@ function showMapDetail(detail) {
   const open = $("map-open");
   open.hidden = !detail.entryId;
   open.dataset.id = detail.entryId || "";
+  const related = $("map-related");
+  const items = detail.related || [];
+  related.replaceChildren(
+    h("div", { class: "map-related-label", text: items.length ? "相關條目" : "沒有其他直接關聯" }),
+    ...items.map((item) => h("button", {
+      type: "button",
+      class: "map-related-item",
+      "data-action": "open-entry",
+      "data-id": item.id,
+    }, [
+      h("span", { text: `${item.id} · ${item.category || ""}` }),
+      item.question || item.id,
+    ])),
+  );
 }
 
 function ensureMap() {
@@ -535,17 +572,25 @@ function ensureMap() {
       h("div", { class: "map-stage" }, [
         h("canvas", { id: "map-canvas" }),
         h("aside", { class: "legend", id: "map-legend" }),
-        h("div", { id: "map-tip", class: "map-panel", hidden: true }, [
-          h("div", { id: "map-tip-kicker", class: "map-panel-kicker" }),
+        h("aside", { id: "map-tip", class: "map-panel", hidden: true }, [
+          h("div", { class: "map-panel-head" }, [
+            h("div", { id: "map-tip-kicker", class: "map-panel-kicker" }),
+            h("button", { type: "button", class: "map-panel-close", "data-action": "map-close", text: "關閉" }),
+          ]),
           h("div", { id: "map-tip-title", class: "map-panel-title" }),
           h("div", { id: "map-tip-body", class: "map-panel-body" }),
+          h("div", { id: "map-related", class: "map-related" }),
           h("button", { type: "button", class: "btn sm", id: "map-open", hidden: true, "data-action": "open-entry", text: "開啟此條目" }),
         ]),
-        h("div", { class: "map-hint", text: "拖曳旋轉・滾輪縮放" }),
+        h("div", { id: "map-hover", class: "map-tooltip", hidden: true }, [
+          h("div", { id: "map-hover-title", class: "map-tooltip-title" }),
+          h("div", { id: "map-hover-cat", class: "map-tooltip-cat" }),
+        ]),
+        h("div", { class: "map-hint", text: "拖曳旋轉・滾輪縮放・停一下會緩緩自轉" }),
       ]),
     );
     page.dataset.ready = "1";
-    mapView = mountKnowledgeMap($("map-canvas"), { onDetail: showMapDetail });
+    mapView = mountKnowledgeMap($("map-canvas"), { onHover: showMapHover, onSelect: showMapDetail });
   }
   const cats = categoriesOf(state.kb.entries);
   fillSelect($("map-category"), [{ value: "", label: "全部" }, ...cats.map((cat) => ({ value: cat, label: cat }))], state.mapCategory);
@@ -561,7 +606,7 @@ function ensureMap() {
       cat.replace(/^[一二三四五六七八九十]+、/, ""),
       h("span", { class: "count", text: String(state.kb.entries.filter((entry) => entry.category === cat).length) }),
     ])),
-    h("p", { text: "問答、分類和關鍵詞連在一起。點分類或搜尋會把其他點淡掉。" }),
+    h("p", { text: "每一筆問答是一顆光點，同分類聚成一塊腦區。線是分類、用詞或來源的關聯。點分類會把其他區淡掉。" }),
   );
   const sig = `${state.kb.meta?.updatedAt || ""}:${state.kb.entries.length}:${state.kb.entries.map((entry) => entry.id).join(",")}`;
   if (mapView.signature !== sig) {
@@ -974,6 +1019,7 @@ document.body.addEventListener("click", (event) => {
   if (action === "view-backup") { viewBackup(button.dataset.sha); return; }
   if (action === "restore") { restore(button.dataset.sha); return; }
   if (action === "clear-token") { clearToken(); updateChrome(); closeModal(); renderRoute(true); toast("已清除權杖"); return; }
+  if (action === "map-close") { mapView?.clearSelection(); return; }
   if (action === "legend-cat") {
     state.mapCategory = state.mapCategory === button.dataset.category ? "" : button.dataset.category;
     ensureMap();
