@@ -297,7 +297,7 @@ function statButton(label, num, attrs, active) {
 function renderKb(force) {
   const page = $("page-kb");
   if (force || !page.querySelector("#kb-q")) {
-    page.replaceChildren(
+    page.replaceChildren(...[
       h("div", { class: "card filters" }, [
         h("div", { class: "filter-row" }, [
           h("input", { id: "kb-q", type: "search", placeholder: "搜尋編號、關鍵字或來源代碼", value: state.filters.q, autocomplete: "off" }),
@@ -315,7 +315,7 @@ function renderKb(force) {
       h("p", { class: "count-line", id: "kb-count" }),
       hasToken() ? null : h("p", { class: "hint", text: "修改資料需要右上角「管理登入」。沒有權杖時只能閱讀和搜尋。" }),
       h("div", { id: "kb-list" }),
-    );
+    ].filter(Boolean));
   }
   const entries = state.kb.entries;
   const cats = categoriesOf(entries);
@@ -938,7 +938,8 @@ async function commitKb(next, message) {
     toast("已提交到 GitHub");
     closeModal();
     mapState.sig = "";
-    renderRoute(true);
+    if (location.hash && location.hash !== "#/kb") location.hash = "#/kb";
+    else renderRoute(true);
   } catch (error) {
     toast(humanize(error), true);
   } finally {
@@ -1149,16 +1150,15 @@ function renderRoute(force = false) {
   else if (state.route === "inbox") renderInbox(force);
   else if (state.route === "guide") renderGuide();
   else if (state.route === "history") renderHistory();
-  if (state.route === "kb" && state.routeArg && findEntry(state.routeArg) && !$("modal-root").childElementCount) {
-    openEntry(state.routeArg, false);
-  }
 }
 
 function applyRoute() {
   const route = parseRoute();
   state.route = route.page;
   state.routeArg = route.arg;
+  closeModal();
   renderRoute(false);
+  if (state.route === "kb" && state.routeArg && findEntry(state.routeArg)) openEntry(state.routeArg, false);
 }
 
 document.body.addEventListener("click", (event) => {

@@ -8,7 +8,7 @@
 
 ## 登入
 
-打開網站會先看到「請輸入管理密碼」。密碼只在瀏覽器裡用來解密，不會寫進這個儲存庫，也不要寫進提交訊息。密碼放在發佈時的 Secrets 卡片（`XINGHONG_KB_PASSWORD`），請從那裡複製。
+打開網站會先看到「請輸入管理密碼」。密碼只在瀏覽器裡用來解密，不會寫進這個儲存庫，也不要寫進提交訊息。管理密碼由管理員另外保管，不在這個檔案裡。
 
 右上角「登出」會清掉這個分頁記住的密碼。
 
@@ -51,7 +51,7 @@
 原始 JSON 網址不再是公開明文。機器人必須自己持有管理密碼，在本地解密，例如：
 
 ```bash
-export XINGHONG_KB_PASSWORD='從 Secrets 卡片複製'
+export XINGHONG_KB_PASSWORD='管理密碼'
 node scripts/decrypt.mjs --stats data/kb.enc.json
 node scripts/decrypt.mjs data/kb.enc.json > /tmp/kb.json
 ```

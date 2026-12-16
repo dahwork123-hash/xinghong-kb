@@ -21,6 +21,8 @@
 
 * { box-sizing: border-box; }
 
+[hidden] { display: none !important; }
+
 html, body {
   margin: 0;
   min-height: 100%;
@@ -450,8 +452,8 @@ input:focus, select:focus, textarea:focus {
 .legend .count { margin-left: auto; color: #cbbba6; font-variant-numeric: tabular-nums; }
 .legend p { color: #b5a594; font-size: 12px; line-height: 1.5; margin: 12px 8px 0; }
 
-.stage { position: relative; min-height: 680px; }
-.stage canvas { width: 100%; height: 100%; display: block; }
+.stage { position: relative; height: 680px; }
+.stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
 .map-tip {
   position: absolute;
   pointer-events: none;
@@ -470,6 +472,7 @@ input:focus, select:focus, textarea:focus {
   left: 50%;
   bottom: 22px;
   transform: translateX(-50%);
+  pointer-events: none;
   background: #2b241c;
   color: #fffdf8;
   border-radius: 999px;
@@ -481,11 +484,14 @@ input:focus, select:focus, textarea:focus {
 .toast.bad { background: var(--accent); }
 
 @media (max-width: 860px) {
+  .topbar { padding: 10px 12px; gap: 8px; }
+  .tabs { order: 3; flex: 1 0 100%; flex-wrap: nowrap; overflow-x: auto; }
+  .tabs a { white-space: nowrap; }
   .stats, .stats-cat { grid-template-columns: repeat(2, 1fr); }
   .filter-actions, .filter-row { flex-wrap: wrap; }
   .filter-actions select, .filter-row input { width: 100%; }
   .map-card { grid-template-columns: 1fr; }
-  .stage { min-height: 520px; }
+  .stage { height: 520px; }
   .legend { display: flex; gap: 4px; overflow: auto; padding-bottom: 8px; }
   .legend h3, .legend p { display: none; }
   .legend button { width: auto; }
