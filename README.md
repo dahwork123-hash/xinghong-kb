@@ -6,6 +6,8 @@
 
 儲存庫：<https://github.com/dahwork123-hash/xinghong-kb>
 
+若網站顯示 404，到這個儲存庫的 Settings → Pages，Build and deployment 的 Source 選 **GitHub Actions**，再到 Actions 把「Deploy GitHub Pages」重新跑一次。這台自動化帳號沒有 Pages 的寫入權限，沒辦法代為打開。
+
 ## 登入
 
 打開網站會先看到「請輸入管理密碼」。密碼只在瀏覽器裡用來解密，不會寫進這個儲存庫，也不要寫進提交訊息。管理密碼由管理員另外保管，不在這個檔案裡。
