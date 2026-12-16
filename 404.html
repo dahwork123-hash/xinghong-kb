@@ -1,0 +1,13 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8" />
+  <title>星鴻知識庫</title>
+  <script>
+    var parts = location.pathname.split("/").filter(Boolean);
+    var root = parts.length ? "/" + parts[0] + "/" : "/";
+    location.replace(root);
+  </script>
+</head>
+<body></body>
+</html>

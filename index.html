@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="referrer" content="no-referrer" />
+  <meta name="robots" content="noindex" />
+  <meta name="description" content="星鴻客服知識庫後台。內容已加密，需管理密碼才能閱讀。" />
+  <meta name="theme-color" content="#f5efe6" />
+  <title>星鴻知識庫</title>
+  <link rel="icon" href="favicon.svg" />
+  <link rel="stylesheet" href="css/app.css" />
+</head>
+<body>
+  <div id="login" class="login-screen">
+    <form class="login-card" id="login-form">
+      <div class="brand">星鴻知識庫</div>
+      <h1>請輸入管理密碼</h1>
+      <p class="muted">問答以密碼在這台瀏覽器解開。密碼不會上傳；按登出就會清掉。</p>
+      <label class="field">
+        <span>管理密碼</span>
+        <input id="login-password" type="password" autocomplete="current-password" required />
+      </label>
+      <button class="btn btn-primary" type="submit" id="login-submit">登入</button>
+      <p class="login-status" id="login-status" hidden></p>
+      <p class="login-error" id="login-error" hidden></p>
+    </form>
+  </div>
+
+  <div id="app" hidden>
+    <header class="topbar">
+      <a class="brand" href="#/kb">星鴻知識庫</a>
+      <nav class="tabs" aria-label="主要">
+        <a href="#/kb" data-route="kb">知識庫</a>
+        <a href="#/map" data-route="map">知識地圖</a>
+        <a href="#/inbox" data-route="inbox">未收錄問題</a>
+        <a href="#/guide" data-route="guide">使用說明</a>
+        <a href="#/history" data-route="history">版本紀錄</a>
+      </nav>
+      <div class="top-actions">
+        <button type="button" id="admin-btn" class="btn btn-ghost sm">管理登入</button>
+        <button type="button" id="logout-btn" class="btn btn-ghost sm">登出</button>
+      </div>
+    </header>
+    <main>
+      <section id="page-kb" class="wrap"></section>
+      <section id="page-map" class="wrap wrap-wide" hidden></section>
+      <section id="page-inbox" class="wrap" hidden></section>
+      <section id="page-guide" class="wrap" hidden></section>
+      <section id="page-history" class="wrap" hidden></section>
+    </main>
+  </div>
+  <div id="modal-root"></div>
+  <div id="toast" class="toast" hidden></div>
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
