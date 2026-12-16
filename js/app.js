@@ -1,5 +1,6 @@
 import { CONFIG } from "./config.js";
 import { decryptJson, encryptJson } from "./crypto.js";
+import { MAP_SWATCHES, mountKnowledgeMap } from "./map3d.js";
 import {
   clearToken,
   fetchContent,
@@ -32,11 +33,11 @@ const state = {
   inboxFilters: { q: "", status: "" },
   mapQuery: "",
   mapCategory: "",
-  mapLabels: false,
   saving: false,
 };
 
-const mapState = { sig: "", nodes: [], links: [], cam: { x: 0, y: 0, k: 1 }, drag: null, hover: -1, raf: 0 };
+const mapState = { sig: "" };
+let mapView = null;
 
 function $(id) { return document.getElementById(id); }
 
@@ -270,6 +271,8 @@ function logout() {
   state.inboxSha = null;
   sessionStorage.removeItem(PASS_KEY);
   closeModal();
+  mapView?.dispose();
+  mapView = null;
   for (const id of ["kb", "map", "inbox", "guide", "history"]) $("page-" + id).replaceChildren();
   $("page-map").dataset.ready = "";
   mapState.sig = "";
@@ -503,6 +506,22 @@ async function renderHistory() {
   }
 }
 
+function showMapDetail(detail) {
+  const tip = $("map-tip");
+  if (!tip) return;
+  if (!detail) {
+    tip.hidden = true;
+    return;
+  }
+  tip.hidden = false;
+  $("map-tip-kicker").textContent = detail.kicker || "";
+  $("map-tip-title").textContent = detail.title || "";
+  $("map-tip-body").textContent = detail.body || "";
+  const open = $("map-open");
+  open.hidden = !detail.entryId;
+  open.dataset.id = detail.entryId || "";
+}
+
 function ensureMap() {
   const page = $("page-map");
   if (page.dataset.ready !== "1") {
@@ -510,307 +529,50 @@ function ensureMap() {
       h("div", { class: "map-tools" }, [
         h("input", { id: "map-q", type: "search", placeholder: "搜尋題目、編號或分類", autocomplete: "off" }),
         h("select", { id: "map-category" }),
-        h("label", {}, [h("input", { id: "map-labels", type: "checkbox" }), "顯示題目"]),
         h("button", { class: "btn sm", type: "button", "data-action": "map-reset", text: "重設視角" }),
         h("span", { class: "count-line", id: "map-count" }),
       ]),
-      h("div", { class: "map-card" }, [
+      h("div", { class: "map-stage" }, [
+        h("canvas", { id: "map-canvas" }),
         h("aside", { class: "legend", id: "map-legend" }),
-        h("div", { class: "stage" }, [
-          h("canvas", { id: "map-canvas" }),
-          h("div", { class: "map-tip", id: "map-tip", hidden: true }),
+        h("div", { id: "map-tip", class: "map-panel", hidden: true }, [
+          h("div", { id: "map-tip-kicker", class: "map-panel-kicker" }),
+          h("div", { id: "map-tip-title", class: "map-panel-title" }),
+          h("div", { id: "map-tip-body", class: "map-panel-body" }),
+          h("button", { type: "button", class: "btn sm", id: "map-open", hidden: true, "data-action": "open-entry", text: "開啟此條目" }),
         ]),
+        h("div", { class: "map-hint", text: "拖曳旋轉・滾輪縮放" }),
       ]),
     );
     page.dataset.ready = "1";
-    bindMap();
+    mapView = mountKnowledgeMap($("map-canvas"), { onDetail: showMapDetail });
   }
   const cats = categoriesOf(state.kb.entries);
   fillSelect($("map-category"), [{ value: "", label: "全部" }, ...cats.map((cat) => ({ value: cat, label: cat }))], state.mapCategory);
-  $("map-q").value = state.mapQuery;
-  $("map-labels").checked = state.mapLabels;
+  const query = $("map-q");
+  if (document.activeElement !== query) query.value = state.mapQuery;
   const legend = $("map-legend");
   legend.replaceChildren(
     h("h3", { text: "分類（點一下聚焦）" }),
     ...cats.map((cat, index) => h("button", {
       type: "button", "data-action": "legend-cat", "data-category": cat, class: state.mapCategory === cat ? "active" : "",
     }, [
-      h("i", { class: "swatch", style: `background:${CAT_COLORS[index % CAT_COLORS.length]};color:${CAT_COLORS[index % CAT_COLORS.length]}` }),
+      h("i", { class: "swatch", style: `background:${MAP_SWATCHES[index % MAP_SWATCHES.length]};color:${MAP_SWATCHES[index % MAP_SWATCHES.length]}` }),
       cat.replace(/^[一二三四五六七八九十]+、/, ""),
       h("span", { class: "count", text: String(state.kb.entries.filter((entry) => entry.category === cat).length) }),
     ])),
-    h("p", { text: "同分類會聚在一起。連線代表共用來源，或題目裡相近的關鍵字。" }),
+    h("p", { text: "問答、分類和關鍵詞連在一起。點分類或搜尋會把其他點淡掉。" }),
   );
-  const sig = `${state.kb.meta?.updatedAt || ""}:${state.kb.entries.length}`;
-  requestAnimationFrame(() => {
-    resizeCanvas();
-    if (mapState.sig !== sig) {
-      buildMap();
-      mapState.sig = sig;
-      simulate(280);
-    }
-    drawMap();
-  });
-}
-
-function keywordsOf(text) {
-  const grams = new Set();
-  const chunks = String(text || "").match(/[\u4e00-\u9fff]{2,}/g) || [];
-  for (const chunk of chunks) {
-    for (let size = 2; size <= 3; size++) {
-      for (let i = 0; i + size <= chunk.length; i++) grams.add(chunk.slice(i, i + size));
-    }
+  const sig = `${state.kb.meta?.updatedAt || ""}:${state.kb.entries.length}:${state.kb.entries.map((entry) => entry.id).join(",")}`;
+  if (mapView.signature !== sig) {
+    mapView.setEntries(state.kb.entries);
+    mapView.signature = sig;
+    mapState.sig = sig;
   }
-  return grams;
-}
-
-function buildMap() {
-  const entries = sortedEntries();
-  const cats = categoriesOf(entries);
-  const width = $("map-canvas").clientWidth || 800;
-  const height = $("map-canvas").clientHeight || 680;
-  const nodes = entries.map((entry, index) => {
-    const catIndex = Math.max(0, cats.indexOf(entry.category));
-    const angle = -Math.PI / 2 + (catIndex / cats.length) * Math.PI * 2;
-    const ring = 150 + (catIndex % 2) * 30;
-    const homeX = Math.cos(angle) * ring;
-    const homeY = Math.sin(angle) * ring * 0.78;
-    const members = entries.filter((item) => item.category === entry.category);
-    const offset = members.indexOf(entry);
-    const spin = offset * 2.399;
-    const radius = 18 + (offset % 5) * 10;
-    return {
-      index, entry, catIndex,
-      color: CAT_COLORS[catIndex % CAT_COLORS.length],
-      x: homeX + Math.cos(spin) * radius,
-      y: homeY + Math.sin(spin) * radius,
-      vx: 0, vy: 0, homeX, homeY,
-    };
-  });
-  const links = [];
-  const seen = new Set();
-  const add = (a, b, kind) => {
-    if (a === b) return;
-    const key = Math.min(a, b) + ":" + Math.max(a, b);
-    if (seen.has(key)) return;
-    seen.add(key);
-    links.push({ a, b, kind });
-  };
-  const bySource = new Map();
-  nodes.forEach((node, index) => {
-    for (const source of node.entry.sources || []) {
-      if (!bySource.has(source)) bySource.set(source, []);
-      bySource.get(source).push(index);
-    }
-  });
-  for (const group of bySource.values()) {
-    if (group.length < 2 || group.length > 5) continue;
-    for (let i = 1; i < group.length; i++) add(group[0], group[i], "source");
-  }
-  nodes.forEach((node, index) => {
-    const refs = (node.entry.answer + "\n" + node.entry.question).match(/Q\d+/g) || [];
-    for (const ref of refs) {
-      const other = nodes.findIndex((item) => item.entry.id === ref);
-      if (other >= 0) add(index, other, "ref");
-    }
-  });
-  const docs = nodes.map((node) => keywordsOf(node.entry.question));
-  const df = new Map();
-  docs.forEach((set) => set.forEach((gram) => df.set(gram, (df.get(gram) || 0) + 1)));
-  const used = new Array(nodes.length).fill(0);
-  for (const [gram, count] of df) {
-    if (count < 2 || count > 4) continue;
-    const group = [];
-    docs.forEach((set, index) => { if (set.has(gram)) group.push(index); });
-    for (let i = 1; i < group.length; i++) {
-      if (used[group[0]] > 3 || used[group[i]] > 3) continue;
-      add(group[0], group[i], "keyword");
-      used[group[0]]++; used[group[i]]++;
-    }
-  }
-  cats.forEach((cat) => {
-    const group = nodes.filter((node) => node.entry.category === cat).map((node) => node.index);
-    for (let i = 1; i < group.length; i += 2) add(group[i - 1], group[i], "category");
-  });
-  mapState.nodes = nodes;
-  mapState.links = links;
-  mapState.cam = { x: 0, y: 0, k: Math.min(1, width / 760) };
-  $("map-count").textContent = `${nodes.length} 筆 · ${links.length} 條連線`;
-  void height;
-}
-
-function simulate(steps) {
-  const nodes = mapState.nodes;
-  for (let step = 0; step < steps; step++) {
-    for (const node of nodes) { node.vx *= 0.72; node.vy *= 0.72; }
-    for (let i = 0; i < nodes.length; i++) {
-      for (let j = i + 1; j < nodes.length; j++) {
-        let dx = nodes[j].x - nodes[i].x;
-        let dy = nodes[j].y - nodes[i].y;
-        let dist = Math.hypot(dx, dy) || 0.1;
-        const force = 520 / (dist * dist);
-        dx /= dist; dy /= dist;
-        nodes[i].vx -= dx * force; nodes[i].vy -= dy * force;
-        nodes[j].vx += dx * force; nodes[j].vy += dy * force;
-      }
-    }
-    for (const link of mapState.links) {
-      const a = nodes[link.a];
-      const b = nodes[link.b];
-      let dx = b.x - a.x;
-      let dy = b.y - a.y;
-      const dist = Math.hypot(dx, dy) || 0.1;
-      const force = (dist - (link.kind === "category" ? 36 : 78)) * 0.012;
-      dx /= dist; dy /= dist;
-      a.vx += dx * force; a.vy += dy * force;
-      b.vx -= dx * force; b.vy -= dy * force;
-    }
-    for (const node of nodes) {
-      node.vx += (node.homeX - node.x) * 0.02;
-      node.vy += (node.homeY - node.y) * 0.02;
-      node.x += node.vx;
-      node.y += node.vy;
-    }
-  }
-}
-
-function resizeCanvas() {
-  const canvas = $("map-canvas");
-  if (!canvas) return;
-  const rect = canvas.getBoundingClientRect();
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  canvas.width = Math.max(1, Math.floor(rect.width * dpr));
-  canvas.height = Math.max(1, Math.floor(rect.height * dpr));
-  mapState.dpr = dpr;
-  mapState.width = rect.width;
-  mapState.height = rect.height;
-}
-
-function nodeScreen(node) {
-  const cam = mapState.cam;
-  return {
-    x: (node.x + cam.x) * cam.k + mapState.width / 2,
-    y: (node.y + cam.y) * cam.k + mapState.height / 2,
-  };
-}
-
-function nodeVisible(node) {
-  if (state.mapCategory && node.entry.category !== state.mapCategory) return false;
-  if (!state.mapQuery) return true;
-  return matchEntry(node.entry, state.mapQuery);
-}
-
-function drawMap() {
-  const canvas = $("map-canvas");
-  if (!canvas || !mapState.nodes.length) return;
-  const ctx = canvas.getContext("2d");
-  const dpr = mapState.dpr || 1;
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  const width = mapState.width;
-  const height = mapState.height;
-  const gradient = ctx.createRadialGradient(width * 0.55, height * 0.45, 40, width * 0.5, height * 0.5, width * 0.7);
-  gradient.addColorStop(0, "#2a2118");
-  gradient.addColorStop(0.5, "#16110d");
-  gradient.addColorStop(1, "#0c0907");
-  ctx.fillStyle = gradient;
-  ctx.fillRect(0, 0, width, height);
-  const active = mapState.nodes.map(nodeVisible);
-  const anyFilter = !!(state.mapQuery || state.mapCategory);
-  ctx.lineWidth = 1;
-  for (const link of mapState.links) {
-    if (anyFilter && (!active[link.a] || !active[link.b])) continue;
-    const a = nodeScreen(mapState.nodes[link.a]);
-    const b = nodeScreen(mapState.nodes[link.b]);
-    ctx.strokeStyle = link.kind === "source" ? "rgba(255,214,150,0.38)" : "rgba(255,220,180,0.14)";
-    ctx.beginPath();
-    ctx.moveTo(a.x, a.y);
-    ctx.lineTo(b.x, b.y);
-    ctx.stroke();
-  }
-  mapState.nodes.forEach((node, index) => {
-    const point = nodeScreen(node);
-    const on = active[index];
-    ctx.globalAlpha = !anyFilter || on ? 1 : 0.12;
-    ctx.shadowColor = node.color;
-    ctx.shadowBlur = on ? 16 : 4;
-    ctx.fillStyle = node.color;
-    ctx.beginPath();
-    ctx.arc(point.x, point.y, index === mapState.hover ? 6.5 : 4.4, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.shadowBlur = 0;
-    if (state.mapLabels && on) {
-      ctx.fillStyle = "rgba(255,244,230,0.88)";
-      ctx.font = "11px sans-serif";
-      ctx.fillText(node.entry.id + " " + node.entry.question.slice(0, 10), point.x + 7, point.y - 7);
-    }
-  });
-  ctx.globalAlpha = 1;
-}
-
-function hitNode(x, y) {
-  for (let i = mapState.nodes.length - 1; i >= 0; i--) {
-    const point = nodeScreen(mapState.nodes[i]);
-    if (Math.hypot(point.x - x, point.y - y) <= 10) return i;
-  }
-  return -1;
-}
-
-function bindMap() {
-  const canvas = $("map-canvas");
-  canvas.addEventListener("pointerdown", (event) => {
-    const rect = canvas.getBoundingClientRect();
-    const x = event.clientX - rect.left;
-    const y = event.clientY - rect.top;
-    const index = hitNode(x, y);
-    mapState.drag = { x: event.clientX, y: event.clientY, ox: event.clientX, oy: event.clientY, index, moved: false };
-    canvas.setPointerCapture(event.pointerId);
-  });
-  canvas.addEventListener("pointermove", (event) => {
-    const rect = canvas.getBoundingClientRect();
-    const x = event.clientX - rect.left;
-    const y = event.clientY - rect.top;
-    if (mapState.drag) {
-      const dx = event.clientX - mapState.drag.x;
-      const dy = event.clientY - mapState.drag.y;
-      if (Math.hypot(event.clientX - mapState.drag.ox, event.clientY - mapState.drag.oy) > 4) mapState.drag.moved = true;
-      if (mapState.drag.index >= 0) {
-        const node = mapState.nodes[mapState.drag.index];
-        node.x += dx / mapState.cam.k;
-        node.y += dy / mapState.cam.k;
-      } else {
-        mapState.cam.x += dx / mapState.cam.k;
-        mapState.cam.y += dy / mapState.cam.k;
-      }
-      mapState.drag.x = event.clientX;
-      mapState.drag.y = event.clientY;
-      drawMap();
-    }
-    const index = hitNode(x, y);
-    mapState.hover = index;
-    const tip = $("map-tip");
-    if (index >= 0) {
-      tip.hidden = false;
-      tip.textContent = mapState.nodes[index].entry.id + "  " + mapState.nodes[index].entry.question;
-      tip.style.left = x + "px";
-      tip.style.top = y + "px";
-    } else tip.hidden = true;
-    canvas.style.cursor = index >= 0 ? "pointer" : "grab";
-  });
-  canvas.addEventListener("pointerup", () => {
-    if (mapState.drag && !mapState.drag.moved && mapState.drag.index >= 0) {
-      openEntry(mapState.nodes[mapState.drag.index].entry.id);
-    }
-    mapState.drag = null;
-  });
-  canvas.addEventListener("wheel", (event) => {
-    event.preventDefault();
-    const factor = event.deltaY < 0 ? 1.08 : 0.92;
-    mapState.cam.k = Math.min(2.6, Math.max(0.35, mapState.cam.k * factor));
-    drawMap();
-  }, { passive: false });
-  window.addEventListener("resize", () => {
-    if (state.route === "map") { resizeCanvas(); drawMap(); }
-  });
+  mapView.setFilter({ query: state.mapQuery, category: state.mapCategory });
+  const stats = mapView.stats();
+  $("map-count").textContent = `${stats.nodes} 節點・${stats.edges} 條關聯`;
+  mapView.start();
 }
 
 function closeModal() {
@@ -1145,6 +907,7 @@ function renderRoute(force = false) {
   if (!state.kb) return;
   updateChrome();
   showPage(state.route);
+  if (state.route !== "map") mapView?.stop();
   if (state.route === "kb") renderKb(force);
   else if (state.route === "map") ensureMap();
   else if (state.route === "inbox") renderInbox(force);
@@ -1217,10 +980,9 @@ document.body.addEventListener("click", (event) => {
     return;
   }
   if (action === "map-reset") {
-    mapState.cam = { x: 0, y: 0, k: 1 };
     state.mapQuery = "";
     state.mapCategory = "";
-    state.mapLabels = false;
+    mapView?.resetView();
     ensureMap();
   }
 });
@@ -1228,7 +990,10 @@ document.body.addEventListener("click", (event) => {
 document.body.addEventListener("input", (event) => {
   if (event.target.id === "kb-q") { state.filters.q = event.target.value; renderKb(false); }
   if (event.target.id === "inbox-q") { state.inboxFilters.q = event.target.value; renderInbox(false); }
-  if (event.target.id === "map-q") { state.mapQuery = event.target.value; drawMap(); }
+  if (event.target.id === "map-q") {
+    state.mapQuery = event.target.value;
+    mapView?.setFilter({ query: state.mapQuery, category: state.mapCategory });
+  }
 });
 
 document.body.addEventListener("change", (event) => {
@@ -1236,7 +1001,6 @@ document.body.addEventListener("change", (event) => {
   if (event.target.id === "kb-status") { state.filters.status = event.target.value; renderKb(false); }
   if (event.target.id === "inbox-status") { state.inboxFilters.status = event.target.value; renderInbox(); }
   if (event.target.id === "map-category") { state.mapCategory = event.target.value; ensureMap(); }
-  if (event.target.id === "map-labels") { state.mapLabels = event.target.checked; drawMap(); }
 });
 
 document.body.addEventListener("submit", (event) => {
