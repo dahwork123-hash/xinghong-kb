@@ -4,15 +4,21 @@ import {
   BufferGeometry,
   Color,
   LineBasicMaterial,
+  LinearFilter,
   LineSegments,
+  Mesh,
   NoToneMapping,
+  OrthographicCamera,
   PerspectiveCamera,
+  PlaneGeometry,
   Points,
   Raycaster,
+  RGBAFormat,
   Scene,
   ShaderMaterial,
   Vector2,
   Vector3,
+  WebGLRenderTarget,
   WebGLRenderer,
 } from "./vendor/three.module.js";
 
@@ -33,7 +39,7 @@ const POINT_VERT = `
   void main() {
     vColor = color;
     vec4 mv = modelViewMatrix * vec4(position, 1.0);
-    gl_PointSize = clamp(aSize * (30.0 / -mv.z), 1.0, 18.0);
+    gl_PointSize = clamp(aSize * (8.2 / -mv.z), 1.0, 2.8);
     gl_Position = projectionMatrix * mv;
   }
 `;
@@ -44,15 +50,65 @@ const POINT_FRAG = `
     vec2 p = gl_PointCoord - vec2(0.5);
     float d = dot(p, p);
     if (d > 0.25) discard;
-    float glow = exp(-d * 14.0);
+    float glow = exp(-d * 5.0);
     gl_FragColor = vec4(vColor, glow);
   }
 `;
 
-const HOME_RADIUS = 3.32;
-const HOME_AZIMUTH = 1.38;
-const HOME_POLAR = 1.36;
-const HOME_LOOK = [0, 0.08, 0];
+const QUAD_VERT = `
+  varying vec2 vUv;
+  void main() {
+    vUv = uv;
+    gl_Position = vec4(position.xy, 0.0, 1.0);
+  }
+`;
+
+const BRIGHT_FRAG = `
+  uniform sampler2D tDiffuse;
+  uniform float threshold;
+  varying vec2 vUv;
+  void main() {
+    vec4 color = texture2D(tDiffuse, vUv);
+    float luma = max(color.r, max(color.g, color.b));
+    float keep = smoothstep(threshold, threshold + 0.28, luma);
+    gl_FragColor = vec4(color.rgb * keep, 1.0);
+  }
+`;
+
+const BLUR_FRAG = `
+  uniform sampler2D tDiffuse;
+  uniform vec2 direction;
+  uniform vec2 resolution;
+  varying vec2 vUv;
+  void main() {
+    vec2 offset = direction / resolution;
+    vec4 sum = texture2D(tDiffuse, vUv) * 0.227027;
+    sum += texture2D(tDiffuse, vUv + offset * 1.384615) * 0.194594;
+    sum += texture2D(tDiffuse, vUv - offset * 1.384615) * 0.194594;
+    sum += texture2D(tDiffuse, vUv + offset * 3.230769) * 0.121622;
+    sum += texture2D(tDiffuse, vUv - offset * 3.230769) * 0.121622;
+    sum += texture2D(tDiffuse, vUv + offset * 5.076923) * 0.070270;
+    sum += texture2D(tDiffuse, vUv - offset * 5.076923) * 0.070270;
+    gl_FragColor = sum;
+  }
+`;
+
+const COMPOSITE_FRAG = `
+  uniform sampler2D tScene;
+  uniform sampler2D tBloom;
+  uniform float strength;
+  varying vec2 vUv;
+  void main() {
+    vec3 scene = texture2D(tScene, vUv).rgb;
+    vec3 bloom = texture2D(tBloom, vUv).rgb;
+    gl_FragColor = vec4(scene + bloom * strength, 1.0);
+  }
+`;
+
+const HOME_RADIUS = 2.95;
+const HOME_AZIMUTH = 1.55;
+const HOME_POLAR = 1.5;
+const HOME_LOOK = [0, -0.04, 0.02];
 
 function mulberry32(seed) {
   let a = seed >>> 0;
@@ -120,12 +176,12 @@ function smin(a, b, k) {
 function sdStem(x, y, z) {
   const ax = 0;
   const ay = -0.04;
-  const az = -0.16;
+  const az = 0.02;
   const bx = 0;
-  const by = -0.74;
-  const bz = -0.02;
-  const ra = 0.12;
-  const rb = 0.05;
+  const by = -0.62;
+  const bz = 0.06;
+  const ra = 0.26;
+  const rb = 0.07;
   const pax = x - ax;
   const pay = y - ay;
   const paz = z - az;
@@ -144,102 +200,86 @@ function sdStem(x, y, z) {
   return Math.hypot(x - cx, y - cy, z - cz) - radius;
 }
 
-function gyri(x, y, z) {
-  const fold = Math.sin(x * 11 + 1.7) * Math.sin(y * 9) * Math.cos(z * 10)
-    + 0.55 * Math.sin(x * 22 + z * 17) * Math.cos(y * 19);
-  return fold * 0.022;
-}
-
 function hemi(x, y, z, side) {
-  let distance = sdEllipsoid(x, y, z, side * 0.26, 0.42, 0.58, 0.32, 0.38, 0.32);
-  distance = smin(distance, sdEllipsoid(x, y, z, side * 0.26, 0.52, 0.06, 0.3, 0.24, 0.36), 0.14);
-  distance = smin(distance, sdEllipsoid(x, y, z, side * 0.44, -0.02, 0.36, 0.28, 0.22, 0.34), 0.055);
-  distance = smin(distance, sdEllipsoid(x, y, z, side * 0.2, 0.28, -0.46, 0.24, 0.26, 0.22), 0.1);
+  let distance = sdEllipsoid(x, y, z, side * 0.06, 0.16, 0.04, 0.38, 0.46, 0.66);
+  distance = smin(distance, sdEllipsoid(x, y, z, side * 0.04, 0.18, 0.5, 0.28, 0.3, 0.26), 0.52);
+  distance = smin(distance, sdEllipsoid(x, y, z, side * 0.15, -0.06, 0.2, 0.24, 0.16, 0.32), 0.48);
+  distance = smin(distance, sdEllipsoid(x, y, z, side * 0.05, 0.1, -0.4, 0.22, 0.28, 0.22), 0.5);
   return distance;
-}
-
-function fissure(x, y, z) {
-  const slab = Math.abs(x) - 0.12;
-  const region = sdEllipsoid(x, y, z, 0, 0.4, 0.05, 0.34, 0.46, 0.9);
-  return Math.max(slab, region);
-}
-
-function sylvian(x, y, z, side) {
-  return sdEllipsoid(x, y, z, side * 0.4, 0.14, 0.22, 0.16, 0.06, 0.34);
-}
-
-function cerebellumCleft(x, y, z) {
-  return sdEllipsoid(x, y, z, 0, 0.0, -0.5, 0.55, 0.065, 0.22);
 }
 
 function brainSdf(x, y, z) {
-  let distance = smin(hemi(x, y, z, -1), hemi(x, y, z, 1), 0.012);
-  distance = smin(distance, sdEllipsoid(x, y, z, -0.2, -0.2, -0.62, 0.26, 0.17, 0.2), 0.08);
-  distance = smin(distance, sdEllipsoid(x, y, z, 0.2, -0.2, -0.62, 0.26, 0.17, 0.2), 0.08);
-  distance = smin(distance, sdEllipsoid(x, y, z, 0, -0.16, -0.54, 0.1, 0.12, 0.14), 0.07);
-  distance = smin(distance, sdStem(x, y, z), 0.09);
-  distance += gyri(x, y, z) * (y > -0.28 ? 1 : 0.2);
-  distance = Math.max(distance, -fissure(x, y, z));
-  distance = Math.max(distance, -sylvian(x, y, z, -1));
-  distance = Math.max(distance, -sylvian(x, y, z, 1));
-  distance = Math.max(distance, -cerebellumCleft(x, y, z));
-  return distance;
+  let distance = smin(hemi(x, y, z, -1), hemi(x, y, z, 1), 0.42);
+  distance = smin(distance, sdEllipsoid(x, y, z, 0, -0.24, -0.46, 0.36, 0.16, 0.24), 0.5);
+  distance = smin(distance, sdStem(x, y, z), 0.42);
+  const fold = Math.sin(x * 5.2 + 0.3) * Math.sin(y * 4.6) * Math.cos(z * 5.0);
+  return distance + fold * 0.004;
 }
 
 function sampleBox(rng, x0, x1, y0, y1, z0, z1) {
   return [x0 + rng() * (x1 - x0), y0 + rng() * (y1 - y0), z0 + rng() * (z1 - z0)];
 }
 
+function sampleVolume(rng) {
+  for (let i = 0; i < 16; i++) {
+    const [x, y, z] = sampleBox(rng, -0.75, 0.75, -0.88, 0.82, -0.9, 0.98);
+    if (brainSdf(x, y, z) < 0.012) return [x, y, z];
+  }
+  return null;
+}
+
 function sampleShell(rng) {
-  for (let i = 0; i < 28; i++) {
-    const [x, y, z] = sampleBox(rng, -1.15, 1.15, -1.2, 1.05, -1.1, 1.15);
+  for (let i = 0; i < 18; i++) {
+    const [x, y, z] = sampleBox(rng, -0.75, 0.75, -0.88, 0.82, -0.9, 0.98);
     const distance = brainSdf(x, y, z);
-    if (distance < 0.02 && distance > -0.08) return [x, y, z];
+    if (distance < 0.015 && distance > -0.045) return [x, y, z];
+  }
+  return null;
+}
+
+function sampleFront(rng) {
+  for (let i = 0; i < 14; i++) {
+    const [x, y, z] = sampleBox(rng, -0.65, 0.65, -0.42, 0.68, -0.5, 0.95);
+    if (brainSdf(x, y, z) < 0.01) return [x, y, z];
   }
   return null;
 }
 
 function sampleInside(rng) {
-  for (let i = 0; i < 24; i++) {
-    const [x, y, z] = sampleBox(rng, -0.85, 0.85, -0.15, 0.85, -0.55, 0.85);
-    if (brainSdf(x, y, z) < -0.09) return [x, y, z];
-  }
-  return null;
+  return sampleVolume(rng);
 }
 
-function sampleFrontalShell(rng) {
-  for (let i = 0; i < 16; i++) {
-    const side = rng() < 0.5 ? -1 : 1;
-    const x = side * (0.02 + rng() * 0.72);
-    const y = 0.12 + rng() * 0.72;
-    const z = 0.22 + rng() * 0.72;
-    const distance = brainSdf(x, y, z);
-    if (distance < 0.02 && distance > -0.08) return [x, y, z];
+function nearbyHairs(dust, rng, count) {
+  const cell = 0.22;
+  const bins = new Map();
+  for (let i = 0; i < dust.length; i++) {
+    const at = dust[i].at;
+    const key = `${Math.floor(at[0] / cell)}|${Math.floor(at[1] / cell)}|${Math.floor(at[2] / cell)}`;
+    let list = bins.get(key);
+    if (!list) {
+      list = [];
+      bins.set(key, list);
+    }
+    list.push(i);
   }
-  return null;
-}
-
-function sampleStem(rng) {
-  for (let i = 0; i < 16; i++) {
-    const t = rng();
-    const y = -0.04 + (-0.74 + 0.04) * t;
-    const z = -0.16 + (-0.02 + 0.16) * t;
-    const angle = rng() * Math.PI * 2;
-    const radius = (0.11 + (0.04 - 0.11) * t) * (0.62 + rng() * 0.4);
-    const x = Math.cos(angle) * radius;
-    const zz = z + Math.sin(angle) * radius * 0.35;
-    const distance = brainSdf(x, y, zz);
-    if (distance < 0.03 && distance > -0.09) return [x, y, zz];
+  const hairs = [];
+  for (let n = 0; n < count * 4 && hairs.length < count; n++) {
+    const index = Math.floor(rng() * dust.length);
+    const from = dust[index].at;
+    const cx = Math.floor(from[0] / cell);
+    const cy = Math.floor(from[1] / cell);
+    const cz = Math.floor(from[2] / cell);
+    const list = bins.get(`${cx + Math.floor(rng() * 3) - 1}|${cy + Math.floor(rng() * 3) - 1}|${cz + Math.floor(rng() * 3) - 1}`);
+    if (!list || !list.length) continue;
+    const other = list[Math.floor(rng() * list.length)];
+    if (other === index) continue;
+    const to = dust[other].at;
+    const dist = Math.hypot(from[0] - to[0], from[1] - to[1], from[2] - to[2]);
+    if (dist < 0.06 || dist > 0.32) continue;
+    hairs.push([from, to]);
   }
-  return null;
-}
-
-function nudge(rng, origin, spread) {
-  return [
-    origin[0] + (rng() - 0.5) * spread,
-    origin[1] + (rng() - 0.5) * spread * 0.7,
-    origin[2] + (rng() - 0.5) * spread,
-  ];
+  if (!hairs.length) hairs.push([[0, 0, 0], [0.01, 0, 0]]);
+  return hairs;
 }
 
 function around(rng, origin, spread) {
@@ -253,23 +293,29 @@ function around(rng, origin, spread) {
 }
 
 const LOBES = [
-  [0.26, 0.42, 0.52],
-  [0.4, -0.02, 0.32],
-  [0.26, 0.48, 0.04],
-  [0.18, 0.26, -0.42],
-  [0.16, -0.14, -0.56],
+  [0.22, 0.28, 0.4],
+  [0.3, -0.06, 0.18],
+  [0.2, 0.22, 0],
+  [0.16, 0.12, -0.32],
+  [0.12, -0.16, -0.4],
 ];
 
-function dustColor(rng, hot) {
+function dustColorAt(rng, x, y, z) {
+  const front = Math.min(1, Math.max(0, (z + 0.08) / 0.72));
+  const heat = front * front;
   const roll = rng();
+  const tealChance = 0.11 - heat * 0.07;
   let color;
-  if (roll < 0.08) color = [0.4, 0.86, 0.78];
-  else if (roll < 0.2) color = [1, 0.97, 0.9];
-  else if (roll < 0.58) color = [1, 0.78, 0.34];
-  else if (roll < 0.84) color = [1, 0.55, 0.18];
-  else color = [0.98, 0.88, 0.55];
-  const gain = (hot ? 0.85 + rng() * 0.35 : 0.35 + rng() * 0.65);
-  return color.map((channel) => Math.min(1, channel * gain));
+  if (roll < tealChance) color = [0.32, 0.9, 0.78];
+  else if (roll < tealChance + 0.13) color = [1, 0.42, 0.12];
+  else if (roll < tealChance + 0.38) color = [1, 0.7, 0.26];
+  else color = [1, 0.93, 0.74];
+  const gain = (0.92 - heat * 0.58) * (0.82 + rng() * 0.18);
+  return {
+    color: color.map((channel) => Math.min(1, channel * gain)),
+    size: 0.52 + rng() * 0.38,
+    heat,
+  };
 }
 
 function hexRgb(hex) {
@@ -433,6 +479,45 @@ function makePoints(positions, colors, sizes) {
   return points;
 }
 
+const WASH_VERT = `
+  attribute float aSize;
+  varying vec3 vColor;
+  void main() {
+    vColor = color;
+    vec4 mv = modelViewMatrix * vec4(position, 1.0);
+    gl_PointSize = clamp(aSize * (78.0 / -mv.z), 26.0, 96.0);
+    gl_Position = projectionMatrix * mv;
+  }
+`;
+
+const WASH_FRAG = `
+  varying vec3 vColor;
+  void main() {
+    vec2 p = gl_PointCoord - vec2(0.5);
+    float d = dot(p, p);
+    if (d > 0.25) discard;
+    float glow = exp(-d * 8.0);
+    gl_FragColor = vec4(vColor * glow, glow);
+  }
+`;
+
+function makeWash(positions, colors, sizes) {
+  const geometry = new BufferGeometry();
+  geometry.setAttribute("position", new BufferAttribute(positions, 3));
+  geometry.setAttribute("color", new BufferAttribute(colors, 3));
+  geometry.setAttribute("aSize", new BufferAttribute(sizes, 1));
+  const points = new Points(geometry, new ShaderMaterial({
+    vertexShader: WASH_VERT,
+    fragmentShader: WASH_FRAG,
+    vertexColors: true,
+    transparent: true,
+    depthWrite: false,
+    blending: AdditiveBlending,
+  }));
+  points.frustumCulled = false;
+  return points;
+}
+
 function makeLines(positions, colors) {
   const geometry = new BufferGeometry();
   geometry.setAttribute("position", new BufferAttribute(positions, 3));
@@ -440,7 +525,7 @@ function makeLines(positions, colors) {
   const lines = new LineSegments(geometry, new LineBasicMaterial({
     vertexColors: true,
     transparent: true,
-    opacity: 0.85,
+    opacity: 0.22,
     blending: AdditiveBlending,
     depthWrite: false,
     depthTest: true,
@@ -463,7 +548,7 @@ export function mountKnowledgeMap(canvas, { onDetail } = {}) {
   const scene = new Scene();
   const camera = new PerspectiveCamera(38, 1, 0.1, 40);
   const raycaster = new Raycaster();
-  raycaster.params.Points.threshold = 0.07;
+  raycaster.params.Points.threshold = 0.11;
   const pointer = new Vector2();
   const look = new Vector3(...HOME_LOOK);
   const lookGoal = new Vector3(...HOME_LOOK);
@@ -482,6 +567,49 @@ export function mountKnowledgeMap(canvas, { onDetail } = {}) {
   let pinned = null;
   let signature = "";
   const pointerState = { down: false, x: 0, y: 0, moved: false };
+  const targetOptions = { minFilter: LinearFilter, magFilter: LinearFilter, format: RGBAFormat, depthBuffer: true };
+  const sceneTarget = new WebGLRenderTarget(2, 2, targetOptions);
+  const bloomA = new WebGLRenderTarget(2, 2, { ...targetOptions, depthBuffer: false });
+  const bloomB = new WebGLRenderTarget(2, 2, { ...targetOptions, depthBuffer: false });
+  const quadScene = new Scene();
+  const quadCamera = new OrthographicCamera(-1, 1, 1, -1, 0, 1);
+  const quad = new Mesh(new PlaneGeometry(2, 2));
+  quadScene.add(quad);
+  const brightMaterial = new ShaderMaterial({
+    uniforms: { tDiffuse: { value: null }, threshold: { value: 0.9 } },
+    vertexShader: QUAD_VERT,
+    fragmentShader: BRIGHT_FRAG,
+    depthTest: false,
+    depthWrite: false,
+  });
+  const blurMaterial = new ShaderMaterial({
+    uniforms: {
+      tDiffuse: { value: null },
+      direction: { value: new Vector2(1, 0) },
+      resolution: { value: new Vector2(1, 1) },
+    },
+    vertexShader: QUAD_VERT,
+    fragmentShader: BLUR_FRAG,
+    depthTest: false,
+    depthWrite: false,
+  });
+  const compositeMaterial = new ShaderMaterial({
+    uniforms: { tScene: { value: null }, tBloom: { value: null }, strength: { value: 0.7 } },
+    vertexShader: QUAD_VERT,
+    fragmentShader: COMPOSITE_FRAG,
+    depthTest: false,
+    depthWrite: false,
+  });
+
+  function blurPass(source, horizontal) {
+    blurMaterial.uniforms.tDiffuse.value = source.texture;
+    blurMaterial.uniforms.direction.value.set(horizontal ? 1 : 0, horizontal ? 0 : 1);
+    blurMaterial.uniforms.resolution.value.set(source.width, source.height);
+    quad.material = blurMaterial;
+    renderer.setRenderTarget(horizontal ? bloomB : bloomA);
+    renderer.render(quadScene, quadCamera);
+    return horizontal ? bloomB : bloomA;
+  }
 
   function placeCamera() {
     const sin = Math.sin(polar);
@@ -499,10 +627,15 @@ export function mountKnowledgeMap(canvas, { onDetail } = {}) {
     renderer.setSize(width, height, false);
     camera.aspect = width / Math.max(1, height);
     camera.updateProjectionMatrix();
+    const bufferWidth = renderer.domElement.width;
+    const bufferHeight = renderer.domElement.height;
+    sceneTarget.setSize(bufferWidth, bufferHeight);
+    bloomA.setSize(bufferWidth, bufferHeight);
+    bloomB.setSize(bufferWidth, bufferHeight);
   }
 
   function clearScene() {
-    for (const object of [realPoints, dustPoints, starPoints, edgeLines, dustLines]) {
+    for (const object of [realPoints, dustPoints, graph && graph.washPoints, starPoints, edgeLines, dustLines]) {
       if (!object) continue;
       scene.remove(object);
       object.geometry.dispose();
@@ -568,7 +701,7 @@ export function mountKnowledgeMap(canvas, { onDetail } = {}) {
     const edgeColors = edgeLines.geometry.attributes.color.array;
     edges.forEach(([a, b], index) => {
       const lit = !filtering || (on[a] && on[b]);
-      const color = lit ? [0.22, 0.15, 0.07] : [0.03, 0.02, 0.015];
+      const color = lit ? [0.78, 0.52, 0.22] : [0.06, 0.04, 0.016];
       for (let end = 0; end < 2; end++) {
         const offset = (index * 2 + end) * 3;
         edgeColors[offset] = color[0];
@@ -583,7 +716,7 @@ export function mountKnowledgeMap(canvas, { onDetail } = {}) {
       for (let i = 0; i < graph.dustLineAnchor.length; i++) {
         const anchor = graph.dustLineAnchor[i];
         const lit = !filtering || (anchor >= 0 && on[anchor]);
-        const color = lit ? [0.16, 0.11, 0.05] : [0.008, 0.006, 0.004];
+        const color = lit ? [0.7, 0.46, 0.18] : [0.05, 0.03, 0.012];
         for (let end = 0; end < 2; end++) {
           const offset = (i * 2 + end) * 3;
           colors[offset] = color[0];
@@ -678,20 +811,20 @@ export function mountKnowledgeMap(canvas, { onDetail } = {}) {
       realPos[index * 3 + 2] = at[2];
       const swatch = hexRgb(MAP_SWATCHES[(node.catIndex >= 0 ? node.catIndex : index) % MAP_SWATCHES.length]);
       let color = swatch;
-      let size = 2.6;
+      let size = 1.15;
       if (node.kind === "category") {
-        color = swatch.map((channel) => Math.min(1, channel * 1.05 + 0.15));
-        size = 4.4;
+        color = swatch.map((channel) => Math.min(1, channel * 0.35 + 0.7));
+        size = 1.55;
       } else if (node.kind === "keyword") {
-        color = [1, 0.9, 0.62];
-        size = 1.7;
+        color = [1, 0.92, 0.7];
+        size = 0.95;
       } else {
         color = [
-          Math.min(1, swatch[0] * 0.45 + 0.62),
-          Math.min(1, swatch[1] * 0.35 + 0.48),
-          Math.min(1, swatch[2] * 0.25 + 0.22),
+          Math.min(1, swatch[0] * 0.25 + 0.78),
+          Math.min(1, swatch[1] * 0.2 + 0.68),
+          Math.min(1, swatch[2] * 0.12 + 0.4),
         ];
-        size = 2.8;
+        size = 1.2;
       }
       realBase[index] = [color[0], color[1], color[2], size];
       realCol[index * 3] = color[0];
@@ -704,29 +837,42 @@ export function mountKnowledgeMap(canvas, { onDetail } = {}) {
     realPoints.renderOrder = 4;
 
     const dust = [];
-    const pushDust = (at, color, size, anchor) => dust.push({ at, color, size, anchor });
-    for (let i = 0; i < 7600; i++) {
+    const pushDust = (at, anchor) => {
+      if (brainSdf(at[0], at[1], at[2]) > 0.02) return;
+      const speck = dustColorAt(rng, at[0], at[1], at[2]);
+      dust.push({ at, color: speck.color, size: speck.size, anchor });
+    };
+    for (let i = 0; i < 22000; i++) {
+      const at = sampleVolume(rng);
+      if (at) pushDust(at, -1);
+    }
+    for (let i = 0; i < 9000; i++) {
       const at = sampleShell(rng);
-      if (at) pushDust(at, dustColor(rng, false), 0.9 + rng() * 1.05, -1);
+      if (at) pushDust(at, -1);
     }
-    for (let i = 0; i < 550; i++) {
-      const at = sampleInside(rng);
-      if (at) pushDust(at, dustColor(rng, false).map((channel) => channel * 0.62), 0.5 + rng() * 0.4, -1);
-    }
-    for (let i = 0; i < 280; i++) {
-      const at = sampleStem(rng);
-      if (at) pushDust(at, dustColor(rng, false), 0.7 + rng() * 0.45, -1);
-    }
-    for (let i = 0; i < 520; i++) {
-      const at = sampleFrontalShell(rng);
-      if (at) pushDust(at, dustColor(rng, true), 0.95 + rng() * 0.45, -1);
+    for (let i = 0; i < 8000; i++) {
+      const at = sampleVolume(rng);
+      if (at && at[2] < 0.08) pushDust(at, -1);
     }
     nodes.forEach((node, index) => {
-      const copies = node.kind === "category" ? 18 : node.kind === "qa" ? 7 : 3;
-      for (let i = 0; i < copies; i++) {
-        pushDust(around(rng, positions[index], node.kind === "category" ? 0.16 : 0.07), dustColor(rng, node.kind !== "keyword"), 0.8 + rng() * 0.55, index);
-      }
+      const copies = node.kind === "category" ? 10 : node.kind === "qa" ? 4 : 2;
+      for (let i = 0; i < copies; i++) pushDust(around(rng, positions[index], node.kind === "category" ? 0.12 : 0.06), index);
     });
+    for (let i = 0; i < 2800; i++) {
+      const t = Math.pow(rng(), 0.75);
+      const y = -0.08 + (-0.62 + 0.08) * t;
+      const z = 0.03 + 0.04 * t;
+      const radius = (0.3 + (0.07 - 0.3) * t) * Math.sqrt(rng());
+      const angle = rng() * Math.PI * 2;
+      const at = [Math.cos(angle) * radius, y, z + Math.sin(angle) * radius * 0.5];
+      const speck = dustColorAt(rng, at[0], at[1], at[2]);
+      dust.push({
+        at,
+        color: speck.color.map((channel) => Math.min(1, channel * 1.4)),
+        size: speck.size * 1.05,
+        anchor: -1,
+      });
+    }
     const dustPos = new Float32Array(dust.length * 3);
     const dustCol = new Float32Array(dust.length * 3);
     const dustSize = new Float32Array(dust.length);
@@ -748,6 +894,36 @@ export function mountKnowledgeMap(canvas, { onDetail } = {}) {
     dustPoints = makePoints(dustPos, dustCol, dustSize);
     dustPoints.renderOrder = 3;
 
+    const wash = [];
+    for (let i = 0; i < 9000; i++) {
+      const at = sampleFront(rng);
+      if (!at) continue;
+      const heat = Math.min(1, Math.max(0, (at[2] + 0.45) / 1.05));
+      const down = Math.min(1, Math.max(0, (at[1] + 0.4) / 0.85));
+      const glow = Math.pow(heat, 0.85) * (0.4 + 0.6 * down);
+      if (glow < 0.08) continue;
+      wash.push({
+        at,
+        color: [0.06 + glow * 0.12, 0.044 + glow * 0.085, 0.012 + glow * 0.02],
+        size: 0.4 + glow * 2.5,
+      });
+    }
+    const washPos = new Float32Array(Math.max(1, wash.length) * 3);
+    const washCol = new Float32Array(Math.max(1, wash.length) * 3);
+    const washSize = new Float32Array(Math.max(1, wash.length));
+    wash.forEach((speck, index) => {
+      washPos[index * 3] = speck.at[0];
+      washPos[index * 3 + 1] = speck.at[1];
+      washPos[index * 3 + 2] = speck.at[2];
+      washCol[index * 3] = speck.color[0];
+      washCol[index * 3 + 1] = speck.color[1];
+      washCol[index * 3 + 2] = speck.color[2];
+      washSize[index] = speck.size;
+    });
+    const washPoints = makeWash(washPos, washCol, washSize);
+    washPoints.renderOrder = 4;
+    graph.washPoints = washPoints;
+
     const stars = 720;
     const starPos = new Float32Array(stars * 3);
     const starCol = new Float32Array(stars * 3);
@@ -764,7 +940,7 @@ export function mountKnowledgeMap(canvas, { onDetail } = {}) {
       starCol[i * 3] = (teal ? 0.45 : 1) * dim;
       starCol[i * 3 + 1] = (teal ? 0.75 : 0.82) * dim;
       starCol[i * 3 + 2] = (teal ? 0.7 : 0.45) * dim;
-      starSize[i] = 0.45 + rng() * 0.35;
+      starSize[i] = 0.85 + rng() * 0.45;
     }
     starPoints = makePoints(starPos, starCol, starSize);
     starPoints.material.blending = AdditiveBlending;
@@ -779,12 +955,7 @@ export function mountKnowledgeMap(canvas, { onDetail } = {}) {
     edgeLines = makeLines(edgePos, edgeCol);
     edgeLines.renderOrder = 2;
 
-    const hair = [];
-    for (let n = 0; n < 1600; n++) {
-      const speck = dust[Math.floor(rng() * dust.length)];
-      const next = nudge(rng, speck.at, 0.045 + rng() * 0.03);
-      hair.push([speck.at, next]);
-    }
+    const hair = nearbyHairs(dust, rng, 11000);
     const whiskerPos = new Float32Array(Math.max(1, hair.length) * 6);
     const whiskerCol = new Float32Array(Math.max(1, hair.length) * 6);
     hair.forEach(([a, b], index) => {
@@ -798,6 +969,7 @@ export function mountKnowledgeMap(canvas, { onDetail } = {}) {
     scene.add(dustLines);
     scene.add(edgeLines);
     scene.add(dustPoints);
+    scene.add(graph.washPoints);
     scene.add(realPoints);
 
     canvas.dataset.nodes = String(nodes.length);
@@ -833,7 +1005,22 @@ export function mountKnowledgeMap(canvas, { onDetail } = {}) {
     look.lerp(lookGoal, 0.06);
     radius += (radiusGoal - radius) * 0.06;
     placeCamera();
+    renderer.setRenderTarget(sceneTarget);
     renderer.render(scene, camera);
+    quad.material = brightMaterial;
+    brightMaterial.uniforms.tDiffuse.value = sceneTarget.texture;
+    renderer.setRenderTarget(bloomA);
+    renderer.render(quadScene, quadCamera);
+    let source = bloomA;
+    for (let pass = 0; pass < 2; pass++) {
+      source = blurPass(source, true);
+      source = blurPass(source, false);
+    }
+    compositeMaterial.uniforms.tScene.value = sceneTarget.texture;
+    compositeMaterial.uniforms.tBloom.value = source.texture;
+    quad.material = compositeMaterial;
+    renderer.setRenderTarget(null);
+    renderer.render(quadScene, quadCamera);
   }
 
   function start() {
@@ -931,6 +1118,13 @@ export function mountKnowledgeMap(canvas, { onDetail } = {}) {
       canvas.removeEventListener("wheel", onWheel);
       document.removeEventListener("visibilitychange", onVisibility);
       clearScene();
+      sceneTarget.dispose();
+      bloomA.dispose();
+      bloomB.dispose();
+      quad.geometry.dispose();
+      brightMaterial.dispose();
+      blurMaterial.dispose();
+      compositeMaterial.dispose();
       renderer.dispose();
       renderer.forceContextLoss();
     },
