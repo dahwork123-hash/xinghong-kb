@@ -3,9 +3,9 @@ import {
   BufferAttribute,
   BufferGeometry,
   Color,
-  LineBasicMaterial,
-  LinearFilter,
+  LinearSRGBColorSpace,
   LineSegments,
+  LinearFilter,
   Mesh,
   NoToneMapping,
   OrthographicCamera,
@@ -22,7 +22,12 @@ import {
   WebGLRenderer,
 } from "./vendor/three.module.js";
 
-export const MAP_SWATCHES = ["#f2c14e", "#e8a04a", "#fff1c9", "#7fd1c7", "#f0d78c", "#f6b38a", "#ffe7c2", "#9ad7cf", "#f8d27a", "#e7c4a8"];
+export const MAP_SWATCHES = ["#f2c14e", "#e8883a", "#fff1d6", "#7fd1c7", "#f0a06a", "#f6d7a8", "#e07a45", "#9ad7cf"];
+
+const PALETTE = MAP_SWATCHES.map((hex) => {
+  const value = parseInt(hex.slice(1), 16);
+  return [((value >> 16) & 255) / 255, ((value >> 8) & 255) / 255, (value & 255) / 255];
+});
 
 const STOP = new Set([
   "的", "了", "是", "在", "和", "與", "或", "及", "也", "就", "都", "而", "被", "把", "對", "從", "以", "為", "有", "不", "沒", "很",
@@ -33,13 +38,49 @@ const STOP = new Set([
   "內容", "資料", "情況", "方式", "包括", "其中", "另外", "此外", "因此", "由於", "關於", "對於", "透過", "經過", "根據",
 ]);
 
+const MAX_DEGREE = 7;
+const HOME_RADIUS = 2.78;
+const HOME_AZIMUTH = 1.18;
+const HOME_POLAR = 1.36;
+const HOME_LOOK = [0, -0.04, -0.02];
+
+const REGIONS = [
+  [-0.48, 0.02, 0.62],
+  [0.48, 0.06, 0.58],
+  [-0.40, 0.44, -0.02],
+  [0.40, 0.46, 0.04],
+  [-0.58, -0.34, 0.2],
+  [0.58, -0.32, 0.16],
+  [-0.30, 0.1, -0.52],
+  [0.30, 0.12, -0.5],
+  [0.02, -0.34, -0.64],
+  [-0.2, 0.02, 0.28],
+  [0.22, 0.04, 0.22],
+  [-0.12, 0.24, 0.18],
+];
+
+const FOCI = [
+  [-0.42, 0.16, 0.48],
+  [0.42, 0.18, 0.46],
+  [-0.36, 0.4, -0.08],
+  [0.36, 0.42, 0.0],
+  [-0.52, -0.28, 0.18],
+  [0.52, -0.26, 0.14],
+  [-0.28, 0.1, -0.46],
+  [0.28, 0.12, -0.44],
+  [-0.16, -0.32, -0.58],
+  [0.16, -0.32, -0.58],
+  [0, 0.08, 0.08],
+  [0, -0.2, 0.02],
+];
+
 const POINT_VERT = `
   attribute float aSize;
   varying vec3 vColor;
   void main() {
     vColor = color;
     vec4 mv = modelViewMatrix * vec4(position, 1.0);
-    gl_PointSize = clamp(aSize * (8.2 / -mv.z), 1.0, 2.8);
+    gl_PointSize = clamp(aSize * (10.4 / -mv.z), 1.2, 7.4);
     gl_Position = projectionMatrix * mv;
   }
 `;
@@ -50,8 +91,27 @@ const POINT_FRAG = `
     vec2 p = gl_PointCoord - vec2(0.5);
     float d = dot(p, p);
     if (d > 0.25) discard;
-    float glow = exp(-d * 5.0);
+    float glow = exp(-d * 10.0);
     gl_FragColor = vec4(vColor, glow);
+  }
+`;
+
+const LINE_VERT = `
+  attribute float aAlpha;
+  varying vec3 vColor;
+  varying float vAlpha;
+  void main() {
+    vColor = color;
+    vAlpha = aAlpha;
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  }
+`;
+
+const LINE_FRAG = `
+  varying vec3 vColor;
+  varying float vAlpha;
+  void main() {
+    gl_FragColor = vec4(vColor, vAlpha);
   }
 `;
 
@@ -70,8 +130,11 @@ const BRIGHT_FRAG = `
   void main() {
     vec4 color = texture2D(tDiffuse, vUv);
     float luma = max(color.r, max(color.g, color.b));
-    float keep = smoothstep(threshold, threshold + 0.28, luma);
-    gl_FragColor = vec4(color.rgb * keep, 1.0);
+    float knee = threshold * 0.5;
+    float soft = clamp(luma - threshold + knee, 0.0, 2.0 * knee);
+    soft = (soft * soft) / (4.0 * knee + 0.0001);
+    float contrib = max(luma - threshold, soft) / max(luma, 0.0001);
+    gl_FragColor = vec4(color.rgb * clamp(contrib, 0.0, 1.0), 1.0);
   }
 `;
 
@@ -101,14 +164,12 @@ const COMPOSITE_FRAG = `
   void main() {
     vec3 scene = texture2D(tScene, vUv).rgb;
     vec3 bloom = texture2D(tBloom, vUv).rgb;
-    gl_FragColor = vec4(scene + bloom * strength, 1.0);
+    vec3 color = scene + bloom * strength;
+    float peak = max(color.r, max(color.g, color.b));
+    color *= 1.0 / (1.0 + max(peak - 0.92, 0.0) * 1.35);
+    gl_FragColor = vec4(color, 1.0);
   }
 `;
-
-const HOME_RADIUS = 2.95;
-const HOME_AZIMUTH = 1.55;
-const HOME_POLAR = 1.5;
-const HOME_LOOK = [0, -0.04, 0.02];
 
 function mulberry32(seed) {
   let a = seed >>> 0;
@@ -160,12 +221,12 @@ function gramsOf(text) {
 }
 
 function sdEllipsoid(x, y, z, cx, cy, cz, rx, ry, rz) {
-  const px = x - cx;
-  const py = y - cy;
-  const pz = z - cz;
-  const k0 = Math.hypot(px / rx, py / ry, pz / rz);
-  const k1 = Math.hypot(px / (rx * rx), py / (ry * ry), pz / (rz * rz));
-  return k0 * (k0 - 1) / Math.max(1e-6, k1);
+  const px = (x - cx) / rx;
+  const py = (y - cy) / ry;
+  const pz = (z - cz) / rz;
+  const k0 = Math.hypot(px, py, pz);
+  const k1 = Math.hypot(px / rx, py / ry, pz / rz);
+  return k0 * (k0 - 1) / Math.max(1e-5, k1);
 }
 
 function smin(a, b, k) {
@@ -173,15 +234,7 @@ function smin(a, b, k) {
   return Math.min(a, b) - h * h * k * 0.25;
 }
 
-function sdStem(x, y, z) {
-  const ax = 0;
-  const ay = -0.04;
-  const az = 0.02;
-  const bx = 0;
-  const by = -0.62;
-  const bz = 0.06;
-  const ra = 0.26;
-  const rb = 0.07;
+function sdCapsule(x, y, z, ax, ay, az, bx, by, bz, ra, rb) {
   const pax = x - ax;
   const pay = y - ay;
   const paz = z - az;
@@ -189,283 +242,387 @@ function sdStem(x, y, z) {
   const bay = by - ay;
   const baz = bz - az;
   const height = Math.hypot(bax, bay, baz) || 1;
-  const ux = bax / height;
-  const uy = bay / height;
-  const uz = baz / height;
-  const t = Math.max(0, Math.min(1, (pax * ux + pay * uy + paz * uz) / height));
+  const t = Math.max(0, Math.min(1, (pax * bax + pay * bay + paz * baz) / (height * height)));
   const radius = ra + (rb - ra) * t;
-  const cx = ax + ux * height * t;
-  const cy = ay + uy * height * t;
-  const cz = az + uz * height * t;
+  const cx = ax + bax * t;
+  const cy = ay + bay * t;
+  const cz = az + baz * t;
   return Math.hypot(x - cx, y - cy, z - cz) - radius;
 }
 
 function hemi(x, y, z, side) {
-  let distance = sdEllipsoid(x, y, z, side * 0.06, 0.16, 0.04, 0.38, 0.46, 0.66);
-  distance = smin(distance, sdEllipsoid(x, y, z, side * 0.04, 0.18, 0.5, 0.28, 0.3, 0.26), 0.52);
-  distance = smin(distance, sdEllipsoid(x, y, z, side * 0.15, -0.06, 0.2, 0.24, 0.16, 0.32), 0.48);
-  distance = smin(distance, sdEllipsoid(x, y, z, side * 0.05, 0.1, -0.4, 0.22, 0.28, 0.22), 0.5);
-  return distance;
+  const lx = x - side * 0.38;
+  let d = sdEllipsoid(lx, y, z, 0, 0.12, -0.02, 0.34, 0.46, 0.56);
+  d = smin(d, sdEllipsoid(lx, y, z, side * 0.06, -0.08, 0.6, 0.34, 0.3, 0.28), 0.15);
+  d = smin(d, sdEllipsoid(lx, y, z, 0, 0.4, -0.14, 0.28, 0.16, 0.34), 0.13);
+  d = smin(d, sdEllipsoid(lx, y, z, side * 0.1, -0.38, 0.18, 0.22, 0.16, 0.34), 0.12);
+  d = smin(d, sdEllipsoid(lx, y, z, 0, 0.06, -0.52, 0.24, 0.28, 0.22), 0.13);
+  return d;
+}
+
+function cerebellum(x, y, z) {
+  const left = sdEllipsoid(x, y, z, -0.18, -0.32, -0.6, 0.2, 0.145, 0.16);
+  const right = sdEllipsoid(x, y, z, 0.18, -0.32, -0.6, 0.2, 0.145, 0.16);
+  const mid = sdEllipsoid(x, y, z, 0, -0.3, -0.64, 0.08, 0.11, 0.12);
+  return smin(smin(left, right, 0.1), mid, 0.08);
+}
+
+function longitudinal(x, y, z) {
+  const ax = Math.abs(x);
+  const band = Math.exp(-(ax * ax) / (0.045 * 0.045));
+  const upper = y > 0.02 && y < 0.62 ? 1 : 0;
+  const along = z > -0.45 && z < 0.62 ? 1 : 0;
+  return band * upper * along * 0.09;
+}
+
+function sylvian(x, y, z) {
+  const ax = Math.abs(x);
+  if (ax < 0.22) return 0;
+  const gy = (y + 0.02) * 0.86 - (z - 0.12) * 0.22;
+  const gz = (y + 0.02) * 0.22 + (z - 0.12) * 0.86;
+  const lateral = Math.max(0, ax - 0.22);
+  const d = Math.hypot(lateral / 0.22, gy / 0.045, gz / 0.38);
+  return d < 1 ? (1 - d) * 0.055 : 0;
+}
+
+function wrinkles(x, y, z) {
+  const s1 = Math.sin(z * 11 + y * 2.2) * Math.cos(x * 4);
+  const s2 = Math.sin(y * 9 + z * 2) * 0.7;
+  const s3 = Math.sin((z * 0.8 + y) * 16) * 0.35;
+  return (s1 * 0.5 + s2 * 0.35 + s3) * 0.012;
 }
 
 function brainSdf(x, y, z) {
-  let distance = smin(hemi(x, y, z, -1), hemi(x, y, z, 1), 0.42);
-  distance = smin(distance, sdEllipsoid(x, y, z, 0, -0.24, -0.46, 0.36, 0.16, 0.24), 0.5);
-  distance = smin(distance, sdStem(x, y, z), 0.42);
-  const fold = Math.sin(x * 5.2 + 0.3) * Math.sin(y * 4.6) * Math.cos(z * 5.0);
-  return distance + fold * 0.004;
+  let d = Math.min(hemi(x, y, z, -1), hemi(x, y, z, 1));
+  d = Math.min(d, sdEllipsoid(x, y, z, 0, 0.02, 0.02, 0.14, 0.055, 0.36));
+  d = smin(d, cerebellum(x, y, z), 0.1);
+  d = smin(d, sdCapsule(x, y, z, 0, -0.16, -0.02, 0, -0.58, 0.05, 0.09, 0.035), 0.1);
+  d = Math.max(d, -sdEllipsoid(x, y, z, 0, -0.52, 0.08, 0.2, 0.14, 0.26));
+  d += longitudinal(x, y, z);
+  d += sylvian(x, y, z);
+  d += wrinkles(x, y, z);
+  return d;
 }
 
-function sampleBox(rng, x0, x1, y0, y1, z0, z1) {
-  return [x0 + rng() * (x1 - x0), y0 + rng() * (y1 - y0), z0 + rng() * (z1 - z0)];
+function unit(rng) {
+  const z = rng() * 2 - 1;
+  const angle = rng() * Math.PI * 2;
+  const radius = Math.sqrt(Math.max(0, 1 - z * z));
+  return [radius * Math.cos(angle), z, radius * Math.sin(angle)];
 }
 
-function sampleVolume(rng) {
-  for (let i = 0; i < 16; i++) {
-    const [x, y, z] = sampleBox(rng, -0.75, 0.75, -0.88, 0.82, -0.9, 0.98);
-    if (brainSdf(x, y, z) < 0.012) return [x, y, z];
+function lightFactor(x, y, z) {
+  const front = Math.max(0, Math.min(1, (z + 0.12) / 1.15));
+  const near = Math.max(0, Math.min(1, (x + 0.08) / 1.1));
+  const t = Math.max(0, Math.min(1, front * 0.62 + near * 0.5));
+  return 0.3 + 1.45 * t * t;
+}
+
+function anchorFor(index) {
+  const region = REGIONS[index % REGIONS.length];
+  const turn = Math.floor(index / REGIONS.length);
+  if (!turn) return region.slice();
+  const angle = turn * 2.399963;
+  return [
+    region[0] + Math.cos(angle) * 0.12,
+    region[1] + Math.sin(angle) * 0.08,
+    region[2] + Math.sin(angle * 0.7) * 0.1,
+  ];
+}
+
+function projectToShell(point) {
+  let x = point[0];
+  let y = point[1];
+  let z = point[2];
+  for (let i = 0; i < 8; i++) {
+    const distance = brainSdf(x, y, z);
+    if (Math.abs(distance) < 0.018) break;
+    const e = 0.02;
+    const gx = brainSdf(x + e, y, z) - brainSdf(x - e, y, z);
+    const gy = brainSdf(x, y + e, z) - brainSdf(x, y - e, z);
+    const gz = brainSdf(x, y, z + e) - brainSdf(x, y, z - e);
+    const length = Math.hypot(gx, gy, gz) || 1;
+    const step = Math.max(-0.08, Math.min(0.08, distance));
+    x -= (gx / length) * step;
+    y -= (gy / length) * step;
+    z -= (gz / length) * step;
   }
-  return null;
+  return [x, y, z];
+}
+
+function scatter(rng, anchor) {
+  const onShell = rng() < 0.75;
+  for (let i = 0; i < 24; i++) {
+    const point = [
+      anchor[0] + (rng() + rng() - 1) * 0.2,
+      anchor[1] + (rng() + rng() - 1) * 0.16,
+      anchor[2] + (rng() + rng() - 1) * 0.2,
+    ];
+    const distance = brainSdf(point[0], point[1], point[2]);
+    if (onShell && distance < 0.016 && distance > -0.05) return point;
+    if (!onShell && distance < -0.045) return point;
+  }
+  return projectToShell(anchor);
 }
 
 function sampleShell(rng) {
-  for (let i = 0; i < 18; i++) {
-    const [x, y, z] = sampleBox(rng, -0.75, 0.75, -0.88, 0.82, -0.9, 0.98);
+  const focus = FOCI[(rng() * FOCI.length) | 0];
+  const dir = unit(rng);
+  let x = focus[0] + (rng() - 0.5) * 0.16;
+  let y = focus[1] + (rng() - 0.5) * 0.16;
+  let z = focus[2] + (rng() - 0.5) * 0.16;
+  for (let i = 0; i < 16; i++) {
     const distance = brainSdf(x, y, z);
-    if (distance < 0.015 && distance > -0.045) return [x, y, z];
-  }
-  return null;
-}
-
-function sampleFront(rng) {
-  for (let i = 0; i < 14; i++) {
-    const [x, y, z] = sampleBox(rng, -0.65, 0.65, -0.42, 0.68, -0.5, 0.95);
-    if (brainSdf(x, y, z) < 0.01) return [x, y, z];
-  }
-  return null;
-}
-
-function sampleInside(rng) {
-  return sampleVolume(rng);
-}
-
-function nearbyHairs(dust, rng, count) {
-  const cell = 0.22;
-  const bins = new Map();
-  for (let i = 0; i < dust.length; i++) {
-    const at = dust[i].at;
-    const key = `${Math.floor(at[0] / cell)}|${Math.floor(at[1] / cell)}|${Math.floor(at[2] / cell)}`;
-    let list = bins.get(key);
-    if (!list) {
-      list = [];
-      bins.set(key, list);
+    if (distance > -0.012 && distance < 0.02) {
+      const sink = 0.008 + rng() * 0.028;
+      return [x - dir[0] * sink, y - dir[1] * sink, z - dir[2] * sink];
     }
-    list.push(i);
+    if (distance > 0.05) return null;
+    const step = Math.max(0.018, Math.min(0.07, -distance * 0.75 + 0.02));
+    x += dir[0] * step;
+    y += dir[1] * step;
+    z += dir[2] * step;
   }
-  const hairs = [];
-  for (let n = 0; n < count * 4 && hairs.length < count; n++) {
-    const index = Math.floor(rng() * dust.length);
-    const from = dust[index].at;
+  return null;
+}
+
+function sampleInner(rng) {
+  const x = (rng() - 0.5) * 1.55;
+  const y = (rng() - 0.5) * 1.35 - 0.02;
+  const z = (rng() - 0.5) * 1.55;
+  if (brainSdf(x, y, z) < -0.055) return [x, y, z];
+  return null;
+}
+
+function collect(rng, count, sample) {
+  const out = [];
+  const max = count * 14;
+  for (let tries = 0; out.length < count && tries < max; tries++) {
+    const point = sample(rng);
+    if (point && brainSdf(point[0], point[1], point[2]) < 0.03) out.push(point);
+  }
+  return out;
+}
+
+function nearestCat(point, anchors) {
+  let best = -1;
+  let bestD = Infinity;
+  for (let i = 0; i < anchors.length; i++) {
+    const anchor = anchors[i];
+    const d = (point[0] - anchor[0]) ** 2 + (point[1] - anchor[1]) ** 2 + (point[2] - anchor[2]) ** 2;
+    if (d < bestD) {
+      bestD = d;
+      best = i;
+    }
+  }
+  return best;
+}
+
+function crossesFissure(a, b) {
+  return a[0] * b[0] < 0 && Math.abs(a[0]) < 0.16 && Math.abs(b[0]) < 0.16 && Math.min(a[1], b[1]) > -0.08;
+}
+
+function buildFibers(points, cats, rng, limit) {
+  const cell = 0.14;
+  const bins = new Map();
+  const keyOf = (x, y, z) => `${Math.floor(x / cell)}|${Math.floor(y / cell)}|${Math.floor(z / cell)}`;
+  points.forEach((point, index) => {
+    const key = keyOf(point[0], point[1], point[2]);
+    let list = bins.get(key);
+    if (!list) bins.set(key, list = []);
+    list.push(index);
+  });
+  const order = points.map((_, index) => index);
+  for (let i = order.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    const swap = order[i];
+    order[i] = order[j];
+    order[j] = swap;
+  }
+  const degree = new Uint8Array(points.length);
+  const used = new Set();
+  const fibers = [];
+  for (const index of order) {
+    if (fibers.length >= limit || degree[index] >= 2) continue;
+    const from = points[index];
     const cx = Math.floor(from[0] / cell);
     const cy = Math.floor(from[1] / cell);
     const cz = Math.floor(from[2] / cell);
-    const list = bins.get(`${cx + Math.floor(rng() * 3) - 1}|${cy + Math.floor(rng() * 3) - 1}|${cz + Math.floor(rng() * 3) - 1}`);
-    if (!list || !list.length) continue;
-    const other = list[Math.floor(rng() * list.length)];
-    if (other === index) continue;
-    const to = dust[other].at;
-    const dist = Math.hypot(from[0] - to[0], from[1] - to[1], from[2] - to[2]);
-    if (dist < 0.06 || dist > 0.32) continue;
-    hairs.push([from, to]);
+    let best = -1;
+    let bestD = 0.15;
+    for (let ox = -1; ox <= 1; ox++) {
+      for (let oy = -1; oy <= 1; oy++) {
+        for (let oz = -1; oz <= 1; oz++) {
+          const list = bins.get(`${cx + ox}|${cy + oy}|${cz + oz}`);
+          if (!list) continue;
+          for (const other of list) {
+            if (other === index || degree[other] >= 2) continue;
+            const to = points[other];
+            if (crossesFissure(from, to)) continue;
+            const dist = Math.hypot(from[0] - to[0], from[1] - to[1], from[2] - to[2]);
+            if (dist < 0.04 || dist >= bestD) continue;
+            const edgeKey = index < other ? index + ":" + other : other + ":" + index;
+            if (used.has(edgeKey)) continue;
+            best = other;
+            bestD = dist;
+          }
+        }
+      }
+    }
+    if (best < 0) continue;
+    const edgeKey = index < best ? index + ":" + best : best + ":" + index;
+    used.add(edgeKey);
+    degree[index]++;
+    degree[best]++;
+    fibers.push({ a: from, b: points[best], cat: cats[index] });
   }
-  if (!hairs.length) hairs.push([[0, 0, 0], [0.01, 0, 0]]);
-  return hairs;
+  return fibers;
 }
 
-function around(rng, origin, spread) {
-  for (let i = 0; i < 24; i++) {
-    const x = origin[0] + (rng() + rng() - 1) * spread;
-    const y = origin[1] + (rng() + rng() - 1) * spread * 0.85;
-    const z = origin[2] + (rng() + rng() - 1) * spread;
-    if (brainSdf(x, y, z) < 0.01) return [x, y, z];
-  }
-  return origin.slice();
-}
-
-const LOBES = [
-  [0.22, 0.28, 0.4],
-  [0.3, -0.06, 0.18],
-  [0.2, 0.22, 0],
-  [0.16, 0.12, -0.32],
-  [0.12, -0.16, -0.4],
-];
-
-function dustColorAt(rng, x, y, z) {
-  const front = Math.min(1, Math.max(0, (z + 0.08) / 0.72));
-  const heat = front * front;
-  const roll = rng();
-  const tealChance = 0.11 - heat * 0.07;
-  let color;
-  if (roll < tealChance) color = [0.32, 0.9, 0.78];
-  else if (roll < tealChance + 0.13) color = [1, 0.42, 0.12];
-  else if (roll < tealChance + 0.38) color = [1, 0.7, 0.26];
-  else color = [1, 0.93, 0.74];
-  const gain = (0.92 - heat * 0.58) * (0.82 + rng() * 0.18);
-  return {
-    color: color.map((channel) => Math.min(1, channel * gain)),
-    size: 0.52 + rng() * 0.38,
-    heat,
+function buildEdges(entries) {
+  const count = entries.length;
+  const empty = { edges: [], neighbors: [], maxDegree: 0 };
+  if (!count) return empty;
+  const scores = new Map();
+  const add = (i, j, weight) => {
+    if (i === j || weight <= 0) return;
+    const a = i < j ? i : j;
+    const b = i < j ? j : i;
+    const key = a + ":" + b;
+    scores.set(key, (scores.get(key) || 0) + weight);
   };
-}
-
-function hexRgb(hex) {
-  const color = new Color(hex);
-  return [color.r, color.g, color.b];
-}
-
-function buildGraph(rawEntries) {
-  const entries = [...rawEntries].sort((a, b) => idNum(a.id) - idNum(b.id) || String(a.id).localeCompare(String(b.id)));
-  const categories = [];
-  for (const entry of entries) if (entry.category && !categories.includes(entry.category)) categories.push(entry.category);
-  let seed = 2166136261;
-  for (const entry of entries) {
-    const text = entry.id + "\0" + entry.category;
-    for (let i = 0; i < text.length; i++) seed = Math.imul(seed ^ text.charCodeAt(i), 16777619);
-  }
-  const rng = mulberry32(seed);
-  const perDoc = entries.map((entry) => {
+  const picked = entries.map((entry) => {
     const counts = new Map();
     for (const gram of gramsOf(`${entry.question}\n${entry.answer}`)) counts.set(gram, (counts.get(gram) || 0) + 1);
     return counts;
   });
   const df = new Map();
-  perDoc.forEach((counts) => counts.forEach((_n, gram) => df.set(gram, (df.get(gram) || 0) + 1)));
-  const maxDf = Math.max(4, Math.floor(entries.length * 0.34));
-  const ranked = [...df.entries()]
-    .filter(([gram, count]) => count >= 2 && count <= maxDf)
-    .sort((a, b) => (b[1] * b[0].length) - (a[1] * a[0].length));
-  const kept = new Set(ranked.slice(0, 220).map(([gram]) => gram));
-  const assigned = perDoc.map((counts, index) => {
-    const picked = [...counts.entries()]
-      .filter(([gram]) => kept.has(gram))
-      .sort((a, b) => (b[1] * b[0].length) - (a[1] * a[0].length))
-      .slice(0, 4)
+  picked.forEach((counts) => counts.forEach((_n, gram) => df.set(gram, (df.get(gram) || 0) + 1)));
+  const maxDf = Math.max(3, Math.floor(count * 0.28));
+  const postings = new Map();
+  picked.forEach((counts, index) => {
+    const terms = [...counts.entries()]
+      .filter(([gram, n]) => n > 0 && gram.length >= 2 && (df.get(gram) || 0) >= 2 && (df.get(gram) || 0) <= maxDf)
+      .sort((a, b) => b[1] * b[0].length - a[1] * a[0].length)
+      .slice(0, 8)
       .map(([gram]) => gram);
-    if (picked.length < 2) {
-      for (const gram of gramsOf(entries[index].question)) {
-        if (gram.length < 2 || STOP.has(gram) || picked.includes(gram)) continue;
-        picked.push(gram);
-        if (picked.length >= 3) break;
-      }
-    }
-    return picked;
-  });
-
-  const nodes = [];
-  const categorySlot = new Map();
-  categories.forEach((category, catIndex) => {
-    categorySlot.set(category, nodes.length);
-    nodes.push({ kind: "category", category, catIndex, qaIndexes: [] });
-  });
-  const qaSlot = [];
-  entries.forEach((entry, entryIndex) => {
-    qaSlot[entryIndex] = nodes.length;
-    const catIndex = Math.max(0, categories.indexOf(entry.category));
-    nodes.push({
-      kind: "qa",
-      entry,
-      entryIndex,
-      catIndex,
-      category: entry.category,
-      keywords: assigned[entryIndex],
-    });
-    const slot = categorySlot.get(entry.category);
-    if (slot != null) nodes[slot].qaIndexes.push(entryIndex);
-  });
-  const keywordSlot = new Map();
-  assigned.forEach((list, entryIndex) => {
-    for (const term of list) {
-      if (!keywordSlot.has(term)) {
-        keywordSlot.set(term, nodes.length);
-        nodes.push({ kind: "keyword", term, catIndex: -1, qaIndexes: [] });
-      }
-      nodes[keywordSlot.get(term)].qaIndexes.push(entryIndex);
+    for (const gram of terms) {
+      let list = postings.get(gram);
+      if (!list) postings.set(gram, list = []);
+      list.push(index);
     }
   });
-
+  for (const list of postings.values()) {
+    if (list.length < 2 || list.length > 28) continue;
+    const weight = list.length > 14 ? 0.55 : 1;
+    for (let a = 0; a < list.length; a++) {
+      for (let b = a + 1; b < list.length; b++) add(list[a], list[b], weight);
+    }
+  }
+  const byCat = new Map();
+  entries.forEach((entry, index) => {
+    let list = byCat.get(entry.category);
+    if (!list) byCat.set(entry.category, list = []);
+    list.push(index);
+  });
+  for (const list of byCat.values()) {
+    if (list.length > 64) continue;
+    for (let a = 0; a < list.length; a++) {
+      for (let b = a + 1; b < list.length; b++) {
+        const i = list[a];
+        const j = list[b];
+        const key = (i < j ? i : j) + ":" + (i < j ? j : i);
+        if (scores.has(key)) scores.set(key, scores.get(key) + 0.9);
+      }
+    }
+  }
+  const idIndex = new Map(entries.map((entry, index) => [entry.id, index]));
+  const sourceBuckets = new Map();
+  entries.forEach((entry, index) => {
+    const text = `${entry.question}\n${entry.answer}\n${entry.sourceText || ""}\n${(entry.sources || []).join(" ")}`;
+    for (const code of new Set(text.match(/(?:KB|TB)-\d+/g) || [])) {
+      let list = sourceBuckets.get(code);
+      if (!list) sourceBuckets.set(code, list = []);
+      list.push(index);
+    }
+    for (const ref of new Set(text.match(/Q\d+/g) || [])) {
+      const other = idIndex.get(ref);
+      if (other != null) add(index, other, 4.2);
+    }
+  });
+  for (const list of sourceBuckets.values()) {
+    if (list.length < 2 || list.length > 24) continue;
+    for (let a = 0; a < list.length; a++) {
+      for (let b = a + 1; b < list.length; b++) add(list[a], list[b], 3.4);
+    }
+  }
+  const candidates = [];
+  for (const [key, score] of scores) {
+    if (score < 0.95) continue;
+    const [i, j] = key.split(":").map(Number);
+    candidates.push({ i, j, score });
+  }
+  candidates.sort((a, b) => b.score - a.score);
+  const degree = new Array(count).fill(0);
   const edges = [];
   const seen = new Set();
-  const link = (a, b) => {
-    if (a == null || b == null || a === b) return;
-    const key = (a < b ? a : b) + ":" + (a < b ? b : a);
-    if (seen.has(key)) return;
+  const link = (i, j) => {
+    if (i === j || degree[i] >= MAX_DEGREE || degree[j] >= MAX_DEGREE) return false;
+    const key = (i < j ? i : j) + ":" + (i < j ? j : i);
+    if (seen.has(key)) return false;
     seen.add(key);
-    edges.push([a, b]);
+    edges.push([i, j]);
+    degree[i]++;
+    degree[j]++;
+    return true;
   };
-  entries.forEach((entry, entryIndex) => {
-    link(qaSlot[entryIndex], categorySlot.get(entry.category));
-    for (const term of assigned[entryIndex]) link(qaSlot[entryIndex], keywordSlot.get(term));
-  });
-  const sets = assigned.map((list) => new Set(list));
-  entries.forEach((_entry, index) => {
-    let best = [];
-    for (let other = index + 1; other < entries.length; other++) {
-      let inter = 0;
-      for (const term of sets[index]) if (sets[other].has(term)) inter++;
-      const union = sets[index].size + sets[other].size - inter;
-      const score = union ? inter / union : 0;
-      if (score >= 0.22) best.push([score, other]);
+  for (const candidate of candidates) link(candidate.i, candidate.j);
+  for (const list of byCat.values()) {
+    for (let a = 0; a < list.length; a++) {
+      const i = list[a];
+      if (degree[i] >= 2) continue;
+      for (let step = 1; step < list.length && degree[i] < 2; step++) {
+        link(i, list[(a + step) % list.length]);
+      }
     }
-    best.sort((a, b) => b[0] - a[0]);
-    for (const [, other] of best.slice(0, 2)) link(qaSlot[index], qaSlot[other]);
+  }
+  const neighbors = entries.map(() => []);
+  edges.forEach(([a, b], index) => {
+    neighbors[a].push(index);
+    neighbors[b].push(index);
   });
+  return { edges, neighbors, maxDegree: degree.reduce((max, value) => Math.max(max, value), 0) };
+}
 
-  const catPos = categories.map((_category, index) => {
-    const lobe = LOBES[index % LOBES.length];
-    const side = index % 2 === 0 ? -1 : 1;
-    return [lobe[0] * side, lobe[1], lobe[2]];
-  });
-  const positions = new Array(nodes.length);
-  nodes.forEach((node, index) => {
-    if (node.kind === "category") positions[index] = around(rng, catPos[node.catIndex] || [0, 0, 0], 0.08);
-  });
-  nodes.forEach((node, index) => {
-    if (node.kind !== "qa") return;
-    const home = catPos[node.catIndex] || [0, 0, 0];
-    positions[index] = around(rng, home, 0.26);
-  });
-  nodes.forEach((node, index) => {
-    if (node.kind !== "keyword") return;
-    const groups = new Map();
-    for (const entryIndex of node.qaIndexes) {
-      const category = entries[entryIndex].category;
-      if (!groups.has(category)) groups.set(category, []);
-      groups.get(category).push(entryIndex);
-    }
-    let best = [];
-    for (const group of groups.values()) if (group.length > best.length) best = group;
-    const acc = [0, 0, 0];
-    for (const entryIndex of best) {
-      const at = positions[qaSlot[entryIndex]];
-      if (!at) continue;
-      acc[0] += at[0]; acc[1] += at[1]; acc[2] += at[2];
-    }
-    const home = best.length ? acc.map((value) => value / best.length) : (sampleInside(rng) || LOBES[0].slice());
-    positions[index] = around(rng, home, 0.1);
-  });
-
-  return { entries, categories, nodes, edges, positions, rng };
+function tint(base, x, y, z, rng, gain) {
+  const light = lightFactor(x, y, z);
+  const jitter = 0.88 + rng() * 0.16;
+  return base.map((channel) => Math.min(1, channel * jitter * gain * light));
 }
 
 function pointMaterial() {
   return new ShaderMaterial({
-    uniforms: {},
     vertexShader: POINT_VERT,
     fragmentShader: POINT_FRAG,
     vertexColors: true,
     transparent: true,
     depthWrite: false,
+    depthTest: false,
     blending: AdditiveBlending,
+    toneMapped: false,
+  });
+}
+
+function lineMaterial() {
+  return new ShaderMaterial({
+    vertexShader: LINE_VERT,
+    fragmentShader: LINE_FRAG,
+    vertexColors: true,
+    transparent: true,
+    depthWrite: false,
+    depthTest: false,
+    blending: AdditiveBlending,
+    toneMapped: false,
   });
 }
 
@@ -479,76 +636,35 @@ function makePoints(positions, colors, sizes) {
   return points;
 }
 
-const WASH_VERT = `
-  attribute float aSize;
-  varying vec3 vColor;
-  void main() {
-    vColor = color;
-    vec4 mv = modelViewMatrix * vec4(position, 1.0);
-    gl_PointSize = clamp(aSize * (78.0 / -mv.z), 26.0, 96.0);
-    gl_Position = projectionMatrix * mv;
-  }
-`;
-
-const WASH_FRAG = `
-  varying vec3 vColor;
-  void main() {
-    vec2 p = gl_PointCoord - vec2(0.5);
-    float d = dot(p, p);
-    if (d > 0.25) discard;
-    float glow = exp(-d * 8.0);
-    gl_FragColor = vec4(vColor * glow, glow);
-  }
-`;
-
-function makeWash(positions, colors, sizes) {
+function makeLines(positions, colors, alphas) {
   const geometry = new BufferGeometry();
   geometry.setAttribute("position", new BufferAttribute(positions, 3));
   geometry.setAttribute("color", new BufferAttribute(colors, 3));
-  geometry.setAttribute("aSize", new BufferAttribute(sizes, 1));
-  const points = new Points(geometry, new ShaderMaterial({
-    vertexShader: WASH_VERT,
-    fragmentShader: WASH_FRAG,
-    vertexColors: true,
-    transparent: true,
-    depthWrite: false,
-    blending: AdditiveBlending,
-  }));
-  points.frustumCulled = false;
-  return points;
-}
-
-function makeLines(positions, colors) {
-  const geometry = new BufferGeometry();
-  geometry.setAttribute("position", new BufferAttribute(positions, 3));
-  geometry.setAttribute("color", new BufferAttribute(colors, 3));
-  const lines = new LineSegments(geometry, new LineBasicMaterial({
-    vertexColors: true,
-    transparent: true,
-    opacity: 0.22,
-    blending: AdditiveBlending,
-    depthWrite: false,
-    depthTest: true,
-  }));
+  geometry.setAttribute("aAlpha", new BufferAttribute(alphas, 1));
+  const lines = new LineSegments(geometry, lineMaterial());
   lines.frustumCulled = false;
   return lines;
 }
 
-export function mountKnowledgeMap(canvas, { onDetail } = {}) {
+export function mountKnowledgeMap(canvas, { onHover, onSelect, onDetail } = {}) {
   const renderer = new WebGLRenderer({
     canvas,
     antialias: false,
     alpha: false,
+    premultipliedAlpha: false,
     powerPreference: "high-performance",
     preserveDrawingBuffer: true,
   });
-  renderer.setClearColor(0x100c09, 1);
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.75));
+  renderer.outputColorSpace = LinearSRGBColorSpace;
   renderer.toneMapping = NoToneMapping;
+  const background = new Color();
+  background.setRGB(0x1a / 255, 0x14 / 255, 0x10 / 255, LinearSRGBColorSpace);
+  renderer.setClearColor(background, 1);
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
   const scene = new Scene();
-  const camera = new PerspectiveCamera(38, 1, 0.1, 40);
+  const camera = new PerspectiveCamera(36, 1, 0.08, 40);
   const raycaster = new Raycaster();
-  raycaster.params.Points.threshold = 0.11;
+  raycaster.params.Points.threshold = 0.072;
   const pointer = new Vector2();
   const look = new Vector3(...HOME_LOOK);
   const lookGoal = new Vector3(...HOME_LOOK);
@@ -563,9 +679,11 @@ export function mountKnowledgeMap(canvas, { onDetail } = {}) {
   let dustPoints = null;
   let starPoints = null;
   let edgeLines = null;
-  let dustLines = null;
-  let pinned = null;
+  let fiberLines = null;
+  let pinned = -1;
+  let hoverIndex = -1;
   let signature = "";
+  let lastInteract = 0;
   const pointerState = { down: false, x: 0, y: 0, moved: false };
   const targetOptions = { minFilter: LinearFilter, magFilter: LinearFilter, format: RGBAFormat, depthBuffer: true };
   const sceneTarget = new WebGLRenderTarget(2, 2, targetOptions);
@@ -576,11 +694,12 @@ export function mountKnowledgeMap(canvas, { onDetail } = {}) {
   const quad = new Mesh(new PlaneGeometry(2, 2));
   quadScene.add(quad);
   const brightMaterial = new ShaderMaterial({
-    uniforms: { tDiffuse: { value: null }, threshold: { value: 0.9 } },
+    uniforms: { tDiffuse: { value: null }, threshold: { value: 0.2 } },
     vertexShader: QUAD_VERT,
     fragmentShader: BRIGHT_FRAG,
     depthTest: false,
     depthWrite: false,
+    toneMapped: false,
   });
   const blurMaterial = new ShaderMaterial({
     uniforms: {
@@ -592,13 +711,15 @@ export function mountKnowledgeMap(canvas, { onDetail } = {}) {
     fragmentShader: BLUR_FRAG,
     depthTest: false,
     depthWrite: false,
+    toneMapped: false,
   });
   const compositeMaterial = new ShaderMaterial({
-    uniforms: { tScene: { value: null }, tBloom: { value: null }, strength: { value: 0.7 } },
+    uniforms: { tScene: { value: null }, tBloom: { value: null }, strength: { value: 1.05 } },
     vertexShader: QUAD_VERT,
     fragmentShader: COMPOSITE_FRAG,
     depthTest: false,
     depthWrite: false,
+    toneMapped: false,
   });
 
   function blurPass(source, horizontal) {
@@ -634,51 +755,88 @@ export function mountKnowledgeMap(canvas, { onDetail } = {}) {
     bloomB.setSize(bufferWidth, bufferHeight);
   }
 
-  function clearScene() {
-    for (const object of [realPoints, dustPoints, graph && graph.washPoints, starPoints, edgeLines, dustLines]) {
-      if (!object) continue;
-      scene.remove(object);
-      object.geometry.dispose();
-      object.material.dispose();
-    }
-    realPoints = dustPoints = starPoints = edgeLines = dustLines = null;
-    graph = null;
-    pinned = null;
+  function disposeObject(object) {
+    if (!object) return;
+    scene.remove(object);
+    object.geometry.dispose();
+    object.material.dispose();
   }
 
-  function paintActive() {
-    if (!graph) return;
-    const { nodes, entries, edges, positions } = graph;
-    const query = graph.query || "";
-    const category = graph.category || "";
-    const on = new Uint8Array(nodes.length);
-    const filtering = !!(query || category);
-    if (!filtering) on.fill(1);
-    else {
-      const qaOn = entries.map((entry) => (!category || entry.category === category) && matchEntry(entry, query));
-      nodes.forEach((node, index) => {
-        if (node.kind === "qa") on[index] = qaOn[node.entryIndex] ? 1 : 0;
-        else if (node.kind === "category") {
-          const named = query && norm(node.category).includes(norm(query));
-          on[index] = node.qaIndexes.some((entryIndex) => qaOn[entryIndex]) || (named && (!category || node.category === category)) ? 1 : 0;
-        } else {
-          const termHit = query && norm(node.term).includes(norm(query));
-          const linked = node.qaIndexes.some((entryIndex) => qaOn[entryIndex]);
-          const inCategory = !category || node.qaIndexes.some((entryIndex) => entries[entryIndex].category === category);
-          on[index] = inCategory && (linked || termHit) ? 1 : 0;
-        }
+  function clearScene() {
+    disposeObject(realPoints);
+    disposeObject(dustPoints);
+    disposeObject(starPoints);
+    disposeObject(edgeLines);
+    disposeObject(fiberLines);
+    realPoints = dustPoints = starPoints = edgeLines = fiberLines = null;
+    graph = null;
+    pinned = -1;
+    hoverIndex = -1;
+  }
+
+  function emitHover(detail) {
+    if (onHover) onHover(detail);
+  }
+
+  function emitSelect(detail) {
+    if (onSelect) onSelect(detail);
+    else if (onDetail) onDetail(detail);
+  }
+
+  function hoverPayload(index, event) {
+    if (!graph || index < 0) return null;
+    const entry = graph.entries[index];
+    const rect = canvas.getBoundingClientRect();
+    return {
+      title: entry.question || entry.id,
+      category: shortCat(entry.category),
+      x: event ? event.clientX - rect.left : 0,
+      y: event ? event.clientY - rect.top : 0,
+    };
+  }
+
+  function selectPayload(index) {
+    if (!graph || index < 0) return null;
+    const entry = graph.entries[index];
+    if (!entry) return null;
+    const related = [];
+    for (const edgeIndex of graph.neighbors[index] || []) {
+      const [a, b] = graph.edges[edgeIndex];
+      const other = graph.entries[a === index ? b : a];
+      if (!other || related.length >= 6) continue;
+      related.push({
+        id: other.id,
+        question: other.question || other.id,
+        category: shortCat(other.category),
       });
     }
+    return {
+      kicker: `${entry.id} · ${shortCat(entry.category)}`,
+      title: entry.question || entry.id,
+      body: entry.answer || "",
+      category: shortCat(entry.category),
+      entryId: entry.id,
+      related,
+    };
+  }
+
+  function paint() {
+    if (!graph || !realPoints) return;
+    const filtering = !!(graph.query || graph.category);
+    const nodeOn = graph.entries.map((entry) => (!graph.category || entry.category === graph.category) && matchEntry(entry, graph.query));
+    const catOn = graph.categories.map((category) => graph.entries.some((entry, index) => entry.category === category && nodeOn[index]));
+    graph.nodeOn = nodeOn;
     const realColors = realPoints.geometry.attributes.color.array;
     const realSizes = realPoints.geometry.attributes.aSize.array;
-    nodes.forEach((node, index) => {
+    graph.entries.forEach((_entry, index) => {
       const base = graph.realBase[index];
-      const dim = !filtering || on[index] ? 1 : 0.08;
-      const boost = filtering && on[index] ? 1.28 : 1;
-      realColors[index * 3] = base[0] * dim;
-      realColors[index * 3 + 1] = base[1] * dim;
-      realColors[index * 3 + 2] = base[2] * dim;
-      realSizes[index] = base[3] * (!filtering || on[index] ? boost : 0.45);
+      const lit = !filtering || nodeOn[index];
+      const hot = index === hoverIndex || index === pinned;
+      const dim = lit ? (hot ? 1.35 : 1) : 0.08;
+      realColors[index * 3] = Math.min(1, base[0] * dim);
+      realColors[index * 3 + 1] = Math.min(1, base[1] * dim);
+      realColors[index * 3 + 2] = Math.min(1, base[2] * dim);
+      realSizes[index] = base[3] * (lit ? (hot ? 1.28 : 1) : 0.55);
     });
     realPoints.geometry.attributes.color.needsUpdate = true;
     realPoints.geometry.attributes.aSize.needsUpdate = true;
@@ -686,48 +844,39 @@ export function mountKnowledgeMap(canvas, { onDetail } = {}) {
     const dustColors = dustPoints.geometry.attributes.color.array;
     const dustSizes = dustPoints.geometry.attributes.aSize.array;
     for (let i = 0; i < graph.dustCount; i++) {
-      const anchor = graph.dustAnchor[i];
-      const lit = !filtering || (anchor >= 0 && on[anchor]);
-      const dim = lit ? 1 : anchor < 0 ? 0.14 : 0.07;
-      const base = graph.dustBase;
-      dustColors[i * 3] = base[i * 3] * dim;
-      dustColors[i * 3 + 1] = base[i * 3 + 1] * dim;
-      dustColors[i * 3 + 2] = base[i * 3 + 2] * dim;
-      dustSizes[i] = graph.dustSize[i] * (lit ? 1 : 0.55);
+      const cat = graph.dustCat[i];
+      const lit = !filtering || (cat >= 0 && catOn[cat]);
+      const dim = lit ? 1 : 0.2;
+      dustColors[i * 3] = graph.dustBase[i * 3] * dim;
+      dustColors[i * 3 + 1] = graph.dustBase[i * 3 + 1] * dim;
+      dustColors[i * 3 + 2] = graph.dustBase[i * 3 + 2] * dim;
+      dustSizes[i] = graph.dustSize[i] * (lit ? 1 : 0.6);
     }
     dustPoints.geometry.attributes.color.needsUpdate = true;
     dustPoints.geometry.attributes.aSize.needsUpdate = true;
 
-    const edgeColors = edgeLines.geometry.attributes.color.array;
-    edges.forEach(([a, b], index) => {
-      const lit = !filtering || (on[a] && on[b]);
-      const color = lit ? [0.78, 0.52, 0.22] : [0.06, 0.04, 0.016];
-      for (let end = 0; end < 2; end++) {
-        const offset = (index * 2 + end) * 3;
-        edgeColors[offset] = color[0];
-        edgeColors[offset + 1] = color[1];
-        edgeColors[offset + 2] = color[2];
-      }
+    const edgeAlpha = edgeLines.geometry.attributes.aAlpha.array;
+    graph.edges.forEach(([a, b], index) => {
+      const lit = !filtering || (nodeOn[a] && nodeOn[b]);
+      const hot = hoverIndex >= 0 && (a === hoverIndex || b === hoverIndex);
+      const alpha = hot ? 0.38 : lit ? 0.11 : 0.014;
+      edgeAlpha[index * 2] = alpha;
+      edgeAlpha[index * 2 + 1] = alpha;
     });
-    edgeLines.geometry.attributes.color.needsUpdate = true;
+    edgeLines.geometry.attributes.aAlpha.needsUpdate = true;
 
-    if (dustLines) {
-      const colors = dustLines.geometry.attributes.color.array;
-      for (let i = 0; i < graph.dustLineAnchor.length; i++) {
-        const anchor = graph.dustLineAnchor[i];
-        const lit = !filtering || (anchor >= 0 && on[anchor]);
-        const color = lit ? [0.7, 0.46, 0.18] : [0.05, 0.03, 0.012];
-        for (let end = 0; end < 2; end++) {
-          const offset = (i * 2 + end) * 3;
-          colors[offset] = color[0];
-          colors[offset + 1] = color[1];
-          colors[offset + 2] = color[2];
-        }
+    if (fiberLines) {
+      const fiberAlpha = fiberLines.geometry.attributes.aAlpha.array;
+      for (let i = 0; i < graph.fiberCat.length; i++) {
+        const cat = graph.fiberCat[i];
+        const lit = !filtering || (cat >= 0 && catOn[cat]);
+        const alpha = lit ? 0.07 : 0.01;
+        fiberAlpha[i * 2] = alpha;
+        fiberAlpha[i * 2 + 1] = alpha;
       }
-      dustLines.geometry.attributes.color.needsUpdate = true;
+      fiberLines.geometry.attributes.aAlpha.needsUpdate = true;
     }
 
-    graph.active = on;
     if (!filtering) {
       lookGoal.set(...HOME_LOOK);
       radiusGoal = HOME_RADIUS;
@@ -735,10 +884,12 @@ export function mountKnowledgeMap(canvas, { onDetail } = {}) {
     }
     const acc = [0, 0, 0];
     let count = 0;
-    nodes.forEach((node, index) => {
-      if (!on[index] || node.kind === "keyword") return;
-      const at = positions[index];
-      acc[0] += at[0]; acc[1] += at[1]; acc[2] += at[2];
+    nodeOn.forEach((on, index) => {
+      if (!on) return;
+      const at = graph.positions[index];
+      acc[0] += at[0];
+      acc[1] += at[1];
+      acc[2] += at[2];
       count++;
     });
     if (!count) {
@@ -747,235 +898,182 @@ export function mountKnowledgeMap(canvas, { onDetail } = {}) {
       return;
     }
     lookGoal.set(acc[0] / count, acc[1] / count, acc[2] / count);
-    radiusGoal = count < 8 ? 2.25 : count < 30 ? 2.4 : 2.55;
-  }
-
-  function detailFor(index) {
-    if (!graph || index < 0) return null;
-    const node = graph.nodes[index];
-    if (node.kind === "qa") {
-      return {
-        kicker: `${node.entry.id} · ${shortCat(node.entry.category)}`,
-        title: node.entry.question,
-        body: node.entry.answer || "",
-        entryId: node.entry.id,
-      };
-    }
-    if (node.kind === "category") {
-      return {
-        kicker: "分類",
-        title: shortCat(node.category),
-        body: `${node.qaIndexes.length} 筆問答聚在這一區。`,
-        entryId: "",
-      };
-    }
-    return {
-      kicker: "關鍵詞",
-      title: node.term,
-      body: `連到 ${node.qaIndexes.length} 筆問答。`,
-      entryId: "",
-    };
+    radiusGoal = count < 8 ? 2.2 : count < 24 ? 2.45 : 2.7;
   }
 
   function pick(event) {
-    if (!realPoints) return -1;
+    if (!realPoints || !graph || !graph.entries.length) return -1;
     const rect = canvas.getBoundingClientRect();
     pointer.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
     pointer.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
     raycaster.setFromCamera(pointer, camera);
     const hits = raycaster.intersectObject(realPoints, false);
-    return hits.length ? hits[0].index : -1;
+    const filtering = graph.query || graph.category;
+    for (const hit of hits) {
+      if (hit.index >= graph.entries.length) continue;
+      if (!filtering || (graph.nodeOn && graph.nodeOn[hit.index])) return hit.index;
+    }
+    return -1;
   }
 
-  function emit(detail) {
-    if (onDetail) onDetail(detail);
+  function setHover(index, event) {
+    if (hoverIndex === index && index < 0) return;
+    const moved = hoverIndex !== index;
+    hoverIndex = index;
+    canvas.classList.toggle("is-hot", index >= 0);
+    if (moved) paint();
+    emitHover(index >= 0 ? hoverPayload(index, event) : null);
   }
 
   function setEntries(rawEntries) {
     clearScene();
-    pinned = null;
-    emit(null);
-    const built = buildGraph(rawEntries || []);
-    graph = built;
-    graph.query = "";
-    graph.category = "";
-    const { nodes, edges, positions, rng } = built;
-    const realPos = new Float32Array(nodes.length * 3);
-    const realCol = new Float32Array(nodes.length * 3);
-    const realSize = new Float32Array(nodes.length);
+    emitHover(null);
+    emitSelect(null);
+    const entries = [...(rawEntries || [])].sort((a, b) => idNum(a.id) - idNum(b.id) || String(a.id).localeCompare(String(b.id)));
+    const categories = [];
+    for (const entry of entries) if (entry.category && !categories.includes(entry.category)) categories.push(entry.category);
+    let seed = 2166136261;
+    for (const entry of entries) {
+      const text = entry.id + "\0" + entry.category;
+      for (let i = 0; i < text.length; i++) seed = Math.imul(seed ^ text.charCodeAt(i), 16777619);
+    }
+    const rng = mulberry32(seed || 1);
+    const dustRng = mulberry32(0x51a7c0de);
+    const anchors = categories.map((_, index) => anchorFor(index));
+    const positions = entries.map((entry) => scatter(rng, anchors[Math.max(0, categories.indexOf(entry.category))] || REGIONS[0]));
+    const linked = buildEdges(entries);
+    const dustBudget = Math.max(4600, Math.min(7600, 8400 - entries.length));
+    const shell = collect(dustRng, Math.round(dustBudget * 0.7), sampleShell);
+    const inner = collect(dustRng, dustBudget - Math.round(dustBudget * 0.7), sampleInner);
+    const dust = shell.concat(inner);
+    const dustCat = dust.map((point) => nearestCat(point, anchors));
+    const fibers = buildFibers(shell, shell.map((point) => nearestCat(point, anchors)), dustRng, Math.min(3200, Math.round(shell.length * 0.5)));
+
+    const realPos = new Float32Array(Math.max(1, entries.length) * 3);
+    const realCol = new Float32Array(Math.max(1, entries.length) * 3);
+    const realSize = new Float32Array(Math.max(1, entries.length));
     const realBase = [];
-    nodes.forEach((node, index) => {
+    entries.forEach((entry, index) => {
       const at = positions[index];
       realPos[index * 3] = at[0];
       realPos[index * 3 + 1] = at[1];
       realPos[index * 3 + 2] = at[2];
-      const swatch = hexRgb(MAP_SWATCHES[(node.catIndex >= 0 ? node.catIndex : index) % MAP_SWATCHES.length]);
-      let color = swatch;
-      let size = 1.15;
-      if (node.kind === "category") {
-        color = swatch.map((channel) => Math.min(1, channel * 0.35 + 0.7));
-        size = 1.55;
-      } else if (node.kind === "keyword") {
-        color = [1, 0.92, 0.7];
-        size = 0.95;
-      } else {
-        color = [
-          Math.min(1, swatch[0] * 0.25 + 0.78),
-          Math.min(1, swatch[1] * 0.2 + 0.68),
-          Math.min(1, swatch[2] * 0.12 + 0.4),
-        ];
-        size = 1.2;
-      }
+      const catIndex = Math.max(0, categories.indexOf(entry.category));
+      const color = tint(PALETTE[catIndex % PALETTE.length], at[0], at[1], at[2], rng, 1.15);
+      const size = 2.15 + lightFactor(at[0], at[1], at[2]) * 0.55;
       realBase[index] = [color[0], color[1], color[2], size];
       realCol[index * 3] = color[0];
       realCol[index * 3 + 1] = color[1];
       realCol[index * 3 + 2] = color[2];
       realSize[index] = size;
     });
-    graph.realBase = realBase;
     realPoints = makePoints(realPos, realCol, realSize);
     realPoints.renderOrder = 4;
 
-    const dust = [];
-    const pushDust = (at, anchor) => {
-      if (brainSdf(at[0], at[1], at[2]) > 0.02) return;
-      const speck = dustColorAt(rng, at[0], at[1], at[2]);
-      dust.push({ at, color: speck.color, size: speck.size, anchor });
-    };
-    for (let i = 0; i < 22000; i++) {
-      const at = sampleVolume(rng);
-      if (at) pushDust(at, -1);
-    }
-    for (let i = 0; i < 9000; i++) {
-      const at = sampleShell(rng);
-      if (at) pushDust(at, -1);
-    }
-    for (let i = 0; i < 8000; i++) {
-      const at = sampleVolume(rng);
-      if (at && at[2] < 0.08) pushDust(at, -1);
-    }
-    nodes.forEach((node, index) => {
-      const copies = node.kind === "category" ? 10 : node.kind === "qa" ? 4 : 2;
-      for (let i = 0; i < copies; i++) pushDust(around(rng, positions[index], node.kind === "category" ? 0.12 : 0.06), index);
+    const dustPos = new Float32Array(Math.max(1, dust.length) * 3);
+    const dustCol = new Float32Array(Math.max(1, dust.length) * 3);
+    const dustSize = new Float32Array(Math.max(1, dust.length));
+    dust.forEach((point, index) => {
+      dustPos[index * 3] = point[0];
+      dustPos[index * 3 + 1] = point[1];
+      dustPos[index * 3 + 2] = point[2];
+      const cat = dustCat[index];
+      const base = cat >= 0 ? PALETTE[cat % PALETTE.length] : PALETTE[dustRng() < 0.08 ? 3 : (dustRng() * 3) | 0];
+      const color = tint(base, point[0], point[1], point[2], dustRng, index < shell.length ? 1.08 : 0.7);
+      const size = (index < shell.length ? 0.95 : 0.72) + dustRng() * 0.35;
+      dustCol[index * 3] = color[0];
+      dustCol[index * 3 + 1] = color[1];
+      dustCol[index * 3 + 2] = color[2];
+      dustSize[index] = size;
     });
-    for (let i = 0; i < 2800; i++) {
-      const t = Math.pow(rng(), 0.75);
-      const y = -0.08 + (-0.62 + 0.08) * t;
-      const z = 0.03 + 0.04 * t;
-      const radius = (0.3 + (0.07 - 0.3) * t) * Math.sqrt(rng());
-      const angle = rng() * Math.PI * 2;
-      const at = [Math.cos(angle) * radius, y, z + Math.sin(angle) * radius * 0.5];
-      const speck = dustColorAt(rng, at[0], at[1], at[2]);
-      dust.push({
-        at,
-        color: speck.color.map((channel) => Math.min(1, channel * 1.4)),
-        size: speck.size * 1.05,
-        anchor: -1,
-      });
-    }
-    const dustPos = new Float32Array(dust.length * 3);
-    const dustCol = new Float32Array(dust.length * 3);
-    const dustSize = new Float32Array(dust.length);
-    const dustAnchor = new Int16Array(dust.length);
-    dust.forEach((speck, index) => {
-      dustPos[index * 3] = speck.at[0];
-      dustPos[index * 3 + 1] = speck.at[1];
-      dustPos[index * 3 + 2] = speck.at[2];
-      dustCol[index * 3] = speck.color[0];
-      dustCol[index * 3 + 1] = speck.color[1];
-      dustCol[index * 3 + 2] = speck.color[2];
-      dustSize[index] = speck.size;
-      dustAnchor[index] = speck.anchor;
-    });
-    graph.dustCount = dust.length;
-    graph.dustBase = dustCol.slice();
-    graph.dustSize = dustSize.slice();
-    graph.dustAnchor = dustAnchor;
-    dustPoints = makePoints(dustPos, dustCol, dustSize);
-    dustPoints.renderOrder = 3;
 
-    const wash = [];
-    for (let i = 0; i < 9000; i++) {
-      const at = sampleFront(rng);
-      if (!at) continue;
-      const heat = Math.min(1, Math.max(0, (at[2] + 0.45) / 1.05));
-      const down = Math.min(1, Math.max(0, (at[1] + 0.4) / 0.85));
-      const glow = Math.pow(heat, 0.85) * (0.4 + 0.6 * down);
-      if (glow < 0.08) continue;
-      wash.push({
-        at,
-        color: [0.06 + glow * 0.12, 0.044 + glow * 0.085, 0.012 + glow * 0.02],
-        size: 0.4 + glow * 2.5,
-      });
-    }
-    const washPos = new Float32Array(Math.max(1, wash.length) * 3);
-    const washCol = new Float32Array(Math.max(1, wash.length) * 3);
-    const washSize = new Float32Array(Math.max(1, wash.length));
-    wash.forEach((speck, index) => {
-      washPos[index * 3] = speck.at[0];
-      washPos[index * 3 + 1] = speck.at[1];
-      washPos[index * 3 + 2] = speck.at[2];
-      washCol[index * 3] = speck.color[0];
-      washCol[index * 3 + 1] = speck.color[1];
-      washCol[index * 3 + 2] = speck.color[2];
-      washSize[index] = speck.size;
-    });
-    const washPoints = makeWash(washPos, washCol, washSize);
-    washPoints.renderOrder = 4;
-    graph.washPoints = washPoints;
-
-    const stars = 720;
-    const starPos = new Float32Array(stars * 3);
-    const starCol = new Float32Array(stars * 3);
-    const starSize = new Float32Array(stars);
-    for (let i = 0; i < stars; i++) {
-      const theta = rng() * Math.PI * 2;
-      const phi = Math.acos(2 * rng() - 1);
-      const r = 4.2 + rng() * 3.4;
-      starPos[i * 3] = r * Math.sin(phi) * Math.cos(theta);
-      starPos[i * 3 + 1] = r * Math.cos(phi) * 0.72;
-      starPos[i * 3 + 2] = r * Math.sin(phi) * Math.sin(theta);
-      const teal = rng() < 0.12;
-      const dim = 0.25 + rng() * 0.55;
-      starCol[i * 3] = (teal ? 0.45 : 1) * dim;
-      starCol[i * 3 + 1] = (teal ? 0.75 : 0.82) * dim;
-      starCol[i * 3 + 2] = (teal ? 0.7 : 0.45) * dim;
-      starSize[i] = 0.85 + rng() * 0.45;
+    const starCount = 80;
+    const starPos = new Float32Array(starCount * 3);
+    const starCol = new Float32Array(starCount * 3);
+    const starSize = new Float32Array(starCount);
+    for (let i = 0; i < starCount; i++) {
+      const dir = unit(dustRng);
+      const r = 7.2 + dustRng() * 5.5;
+      starPos[i * 3] = dir[0] * r;
+      starPos[i * 3 + 1] = dir[1] * r * 0.72;
+      starPos[i * 3 + 2] = dir[2] * r;
+      const dim = 0.16 + dustRng() * 0.22;
+      const teal = dustRng() < 0.12;
+      starCol[i * 3] = (teal ? 0.45 : 0.9) * dim;
+      starCol[i * 3 + 1] = (teal ? 0.7 : 0.75) * dim;
+      starCol[i * 3 + 2] = (teal ? 0.66 : 0.45) * dim;
+      starSize[i] = 0.55 + dustRng() * 0.35;
     }
     starPoints = makePoints(starPos, starCol, starSize);
-    starPoints.material.blending = AdditiveBlending;
     starPoints.renderOrder = 0;
+    dustPoints = makePoints(dustPos, dustCol, dustSize);
+    dustPoints.renderOrder = 2;
 
-    const edgePos = new Float32Array(Math.max(1, edges.length) * 6);
-    const edgeCol = new Float32Array(Math.max(1, edges.length) * 6);
-    edges.forEach(([a, b], index) => {
+    const edgeCount = Math.max(1, linked.edges.length);
+    const edgePos = new Float32Array(edgeCount * 6);
+    const edgeCol = new Float32Array(edgeCount * 6);
+    const edgeAlpha = new Float32Array(edgeCount * 2);
+    linked.edges.forEach(([a, b], index) => {
       edgePos.set(positions[a], index * 6);
       edgePos.set(positions[b], index * 6 + 3);
+      const colorA = realBase[a] || PALETTE[0];
+      const colorB = realBase[b] || PALETTE[0];
+      edgeCol.set(colorA.slice(0, 3), index * 6);
+      edgeCol.set(colorB.slice(0, 3), index * 6 + 3);
+      edgeAlpha[index * 2] = edgeAlpha[index * 2 + 1] = 0.12;
     });
-    edgeLines = makeLines(edgePos, edgeCol);
-    edgeLines.renderOrder = 2;
+    edgeLines = makeLines(edgePos, edgeCol, edgeAlpha);
+    edgeLines.renderOrder = 3;
 
-    const hair = nearbyHairs(dust, rng, 11000);
-    const whiskerPos = new Float32Array(Math.max(1, hair.length) * 6);
-    const whiskerCol = new Float32Array(Math.max(1, hair.length) * 6);
-    hair.forEach(([a, b], index) => {
-      whiskerPos.set(a, index * 6);
-      whiskerPos.set(b, index * 6 + 3);
+    const fiberCount = Math.max(1, fibers.length);
+    const fiberPos = new Float32Array(fiberCount * 6);
+    const fiberCol = new Float32Array(fiberCount * 6);
+    const fiberAlpha = new Float32Array(fiberCount * 2);
+    const fiberCat = [];
+    fibers.forEach((fiber, index) => {
+      fiberPos.set(fiber.a, index * 6);
+      fiberPos.set(fiber.b, index * 6 + 3);
+      const base = fiber.cat >= 0 ? PALETTE[fiber.cat % PALETTE.length] : PALETTE[0];
+      const color = base.map((channel) => channel * 0.72);
+      fiberCol.set(color, index * 6);
+      fiberCol.set(color, index * 6 + 3);
+      fiberAlpha[index * 2] = fiberAlpha[index * 2 + 1] = 0.07;
+      fiberCat.push(fiber.cat);
     });
-    graph.dustLineAnchor = hair.map(() => -1);
-    dustLines = makeLines(whiskerPos, whiskerCol);
-    dustLines.renderOrder = 1;
+    fiberLines = makeLines(fiberPos, fiberCol, fiberAlpha);
+    fiberLines.renderOrder = 1;
+
+    graph = {
+      entries,
+      categories,
+      positions,
+      edges: linked.edges,
+      neighbors: linked.neighbors,
+      maxDegree: linked.maxDegree,
+      realBase,
+      dustCount: dust.length,
+      dustBase: dustCol.slice(0, dust.length * 3),
+      dustSize: dustSize.slice(0, dust.length),
+      dustCat,
+      fiberCat,
+      shellCount: shell.length,
+      innerCount: inner.length,
+      query: "",
+      category: "",
+      nodeOn: entries.map(() => true),
+    };
     scene.add(starPoints);
-    scene.add(dustLines);
-    scene.add(edgeLines);
+    scene.add(fiberLines);
     scene.add(dustPoints);
-    scene.add(graph.washPoints);
+    scene.add(edgeLines);
     scene.add(realPoints);
-
-    canvas.dataset.nodes = String(nodes.length);
-    canvas.dataset.edges = String(edges.length);
-    canvas.dataset.points = String(nodes.length + dust.length + stars);
-    paintActive();
+    canvas.dataset.nodes = String(entries.length);
+    canvas.dataset.edges = String(linked.edges.length);
+    canvas.dataset.points = String(entries.length + dust.length + starCount);
+    canvas.dataset.shell = String(shell.length);
+    canvas.dataset.inner = String(inner.length);
+    canvas.dataset.maxDegree = String(linked.maxDegree);
+    paint();
     resize();
   }
 
@@ -983,9 +1081,17 @@ export function mountKnowledgeMap(canvas, { onDetail } = {}) {
     if (!graph) return;
     graph.query = query.trim();
     graph.category = category;
-    pinned = null;
-    paintActive();
-    emit(null);
+    pinned = -1;
+    hoverIndex = -1;
+    paint();
+    emitHover(null);
+    emitSelect(null);
+  }
+
+  function clearSelection() {
+    pinned = -1;
+    paint();
+    emitSelect(null);
   }
 
   function resetView() {
@@ -995,21 +1101,31 @@ export function mountKnowledgeMap(canvas, { onDetail } = {}) {
     radiusGoal = HOME_RADIUS;
     look.set(...HOME_LOOK);
     lookGoal.set(...HOME_LOOK);
-    pinned = null;
-    emit(null);
+    pinned = -1;
+    hoverIndex = -1;
+    lastInteract = 0;
+    emitHover(null);
+    emitSelect(null);
+    if (graph) {
+      graph.query = graph.query || "";
+      paint();
+    }
   }
 
   function frame() {
     raf = requestAnimationFrame(frame);
-    if (!pointerState.down) azimuth += 0.00115;
+    const idle = performance.now() - lastInteract;
+    if (!pointerState.down && hoverIndex < 0 && idle > 1100) azimuth += 0.00062;
     look.lerp(lookGoal, 0.06);
     radius += (radiusGoal - radius) * 0.06;
     placeCamera();
     renderer.setRenderTarget(sceneTarget);
+    renderer.clear();
     renderer.render(scene, camera);
     quad.material = brightMaterial;
     brightMaterial.uniforms.tDiffuse.value = sceneTarget.texture;
     renderer.setRenderTarget(bloomA);
+    renderer.clear();
     renderer.render(quadScene, quadCamera);
     let source = bloomA;
     for (let pass = 0; pass < 2; pass++) {
@@ -1040,6 +1156,8 @@ export function mountKnowledgeMap(canvas, { onDetail } = {}) {
     pointerState.moved = false;
     pointerState.x = event.clientX;
     pointerState.y = event.clientY;
+    lastInteract = performance.now();
+    canvas.classList.add("is-dragging");
     canvas.setPointerCapture?.(event.pointerId);
   }
 
@@ -1049,33 +1167,39 @@ export function mountKnowledgeMap(canvas, { onDetail } = {}) {
       const dy = event.clientY - pointerState.y;
       if (Math.hypot(dx, dy) > 2) pointerState.moved = true;
       azimuth -= dx * 0.005;
-      polar = Math.min(Math.PI - 0.18, Math.max(0.22, polar + dy * 0.005));
+      polar = Math.min(Math.PI - 0.22, Math.max(0.22, polar + dy * 0.0045));
       pointerState.x = event.clientX;
       pointerState.y = event.clientY;
+      lastInteract = performance.now();
       return;
     }
-    if (pinned) return;
-    emit(detailFor(pick(event)));
+    setHover(pick(event), event);
   }
 
   function onPointerUp(event) {
     const moved = pointerState.moved;
     pointerState.down = false;
+    canvas.classList.remove("is-dragging");
+    lastInteract = performance.now();
     if (moved) return;
-    const detail = detailFor(pick(event));
-    pinned = detail;
-    emit(detail);
+    const index = pick(event);
+    pinned = index;
+    paint();
+    emitSelect(index >= 0 ? selectPayload(index) : null);
+    if (index >= 0) emitHover(hoverPayload(index, event));
   }
 
   function onWheel(event) {
     event.preventDefault();
+    lastInteract = performance.now();
     const next = radiusGoal * (event.deltaY > 0 ? 1.08 : 0.92);
-    radiusGoal = Math.min(8.2, Math.max(1.9, next));
+    radiusGoal = Math.min(8, Math.max(1.85, next));
   }
 
   function onPointerLeave() {
     pointerState.down = false;
-    if (!pinned) emit(null);
+    canvas.classList.remove("is-dragging");
+    setHover(-1, null);
   }
 
   function onVisibility() {
@@ -1096,6 +1220,7 @@ export function mountKnowledgeMap(canvas, { onDetail } = {}) {
     setEntries,
     setFilter,
     resetView,
+    clearSelection,
     resize,
     start,
     stop,
@@ -1103,9 +1228,10 @@ export function mountKnowledgeMap(canvas, { onDetail } = {}) {
     set signature(value) { signature = value; },
     stats() {
       return {
-        nodes: graph ? graph.nodes.length : 0,
+        nodes: graph ? graph.entries.length : 0,
         edges: graph ? graph.edges.length : 0,
         points: Number(canvas.dataset.points || 0),
+        maxDegree: graph ? graph.maxDegree : 0,
       };
     },
     dispose() {
